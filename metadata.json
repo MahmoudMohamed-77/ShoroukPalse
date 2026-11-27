@@ -1,0 +1,6 @@
+{
+  "name": "ShoroukPulse",
+  "description": "Automated Facebook group comment extraction and lead intelligence workspace for El Shorouk City real estate.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
