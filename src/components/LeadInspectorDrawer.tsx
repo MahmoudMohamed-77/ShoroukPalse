@@ -4,10 +4,19 @@ import {
   Copy,
   ExternalLink,
   MessageCircle,
+  MessageSquare,
   Phone,
+  Search,
   Trash2,
   X,
 } from 'lucide-react';
+import {
+  buildFacebookPeopleSearchUrl,
+  buildMessengerTemplate,
+  buildPreparedMessengerUrl,
+  buildWhatsAppTemplate,
+  buildWhatsAppUrl,
+} from '../lib/messenger';
 import type { LeadRecord, LeadStatus } from '../types/lead';
 
 interface LeadInspectorDrawerProps {
@@ -21,6 +30,7 @@ interface LeadInspectorDrawerProps {
       brokerNotes?: string;
       phoneText?: string;
       postUrl?: string;
+      authorProfileUrl?: string;
     }
   ) => Promise<void>;
   onDeleteLead: (leadId: string) => Promise<void>;
@@ -34,38 +44,6 @@ const STATUS_OPTIONS: LeadStatus[] = [
   'Ignored',
 ];
 
-function formatWhatsAppPhone(rawPhone: string): string {
-  const digits = rawPhone.replace(/\D/g, '');
-  if (digits.startsWith('20') && digits.length === 12) return digits;
-  if (digits.startsWith('0') && digits.length === 11) return `2${digits}`;
-  return `2${digits}`;
-}
-
-function buildWhatsAppTemplate(lead: LeadRecord): string {
-  const namePart =
-    lead.authorName && lead.authorName !== 'Facebook Member'
-      ? ` ${lead.authorName}`
-      : '';
-  const districtPart =
-    lead.district && !lead.district.includes('General')
-      ? ` في ${lead.district}`
-      : ' في مدينة الشروق';
-  const propertyPart =
-    lead.propertyType && lead.propertyType !== 'Unspecified'
-      ? ` (${lead.propertyType})`
-      : '';
-  const budgetPart =
-    lead.budgetText && lead.budgetText !== 'Not stated'
-      ? ` بميزانية ${lead.budgetText}`
-      : '';
-
-  const intro = `أهلاً بحضرتك${namePart}، بخصوص تعليق حضرتك على جروب "${lead.groupName}" عن وحدة${propertyPart}${districtPart}${budgetPart}.`;
-  const followUp =
-    lead.suggestedReply?.trim() ||
-    'متاح لدينا خيارات مناسبة حالياً، هل يناسب حضرتك إرسال التفاصيل والصور وتحديد موعد للمعاينة؟';
-
-  return `${intro}\n\n${followUp}`;
-}
 
 function getSafeHttpUrl(raw?: string): string | null {
   const trimmed = (raw ?? '').trim();
@@ -91,29 +69,46 @@ export const LeadInspectorDrawer: React.FC<LeadInspectorDrawerProps> = ({
   const [notes, setNotes] = useState('');
   const [phoneInput, setPhoneInput] = useState('');
   const [postUrlInput, setPostUrlInput] = useState('');
+  const [profileUrlInput, setProfileUrlInput] = useState('');
   const [whatsappMessage, setWhatsappMessage] = useState('');
+  const [messengerMessage, setMessengerMessage] = useState('');
   const [saving, setSaving] = useState(false);
   const [copiedReply, setCopiedReply] = useState(false);
+  const [messengerCopiedNotice, setMessengerCopiedNotice] = useState(false);
 
   useEffect(() => {
     if (lead) {
       setNotes(lead.brokerNotes || '');
       setPhoneInput(lead.phoneNumbers.join(', '));
       setPostUrlInput(lead.postUrl || '');
+      setProfileUrlInput(lead.authorProfileUrl || '');
       setWhatsappMessage(buildWhatsAppTemplate(lead));
+      setMessengerMessage(buildMessengerTemplate(lead));
       setCopiedReply(false);
+      setMessengerCopiedNotice(false);
     }
   }, [lead]);
 
   if (!lead) return null;
 
+  const hasPhone = lead.phoneNumbers.length > 0;
+
   const handleCopyReply = async () => {
     try {
-      const textToCopy =
-        lead.phoneNumbers.length > 0 ? whatsappMessage : lead.suggestedReply;
+      const textToCopy = hasPhone ? whatsappMessage : messengerMessage;
       await navigator.clipboard.writeText(textToCopy);
       setCopiedReply(true);
       setTimeout(() => setCopiedReply(false), 1800);
+    } catch {
+      // Clipboard may be blocked in restricted contexts
+    }
+  };
+
+  const handleCopyForMessenger = async () => {
+    try {
+      await navigator.clipboard.writeText(messengerMessage);
+      setMessengerCopiedNotice(true);
+      setTimeout(() => setMessengerCopiedNotice(false), 2600);
     } catch {
       // Clipboard may be blocked in restricted contexts
     }
@@ -127,6 +122,7 @@ export const LeadInspectorDrawer: React.FC<LeadInspectorDrawerProps> = ({
         brokerNotes: notes,
         phoneText: phoneInput,
         postUrl: postUrlInput,
+        authorProfileUrl: profileUrlInput,
       });
     } finally {
       setSaving(false);
@@ -144,11 +140,13 @@ export const LeadInspectorDrawer: React.FC<LeadInspectorDrawerProps> = ({
       : 'Open Facebook Group';
 
   const primaryPhone = lead.phoneNumbers[0] || '';
-  const whatsappUrl = primaryPhone
-    ? `https://wa.me/${formatWhatsAppPhone(primaryPhone)}?text=${encodeURIComponent(
-        whatsappMessage
-      )}`
-    : null;
+  const whatsappUrl = buildWhatsAppUrl(primaryPhone, whatsappMessage);
+
+  const messengerUrl = buildPreparedMessengerUrl(
+    lead.authorProfileUrl,
+    messengerMessage
+  );
+  const peopleSearchUrl = buildFacebookPeopleSearchUrl(lead.authorName);
 
   return (
     <div
@@ -215,7 +213,7 @@ export const LeadInspectorDrawer: React.FC<LeadInspectorDrawerProps> = ({
           </div>
 
           {/* Direct Contact Actions */}
-          {lead.phoneNumbers.length > 0 && (
+          {hasPhone ? (
             <div className="flex flex-wrap items-center gap-2.5 border-y border-slate-200 py-4">
               {lead.phoneNumbers.map((phone) => (
                 <a
@@ -238,6 +236,55 @@ export const LeadInspectorDrawer: React.FC<LeadInspectorDrawerProps> = ({
                   Message on WhatsApp
                 </a>
               )}
+            </div>
+          ) : (
+            <div className="space-y-2 border-y border-slate-200 py-4">
+              <div className="flex flex-wrap items-center gap-2.5">
+                {messengerUrl ? (
+                  <a
+                    href={messengerUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    onClick={() => void handleCopyForMessenger()}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F766E] px-3.5 py-2 text-xs font-medium text-white transition-colors hover:bg-[#0D655E] whitespace-nowrap shrink-0"
+                  >
+                    <MessageSquare className="h-3.5 w-3.5" />
+                    Message on Messenger
+                  </a>
+                ) : (
+                  verificationUrl && (
+                    <a
+                      href={verificationUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      onClick={() => void handleCopyForMessenger()}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F766E] px-3.5 py-2 text-xs font-medium text-white transition-colors hover:bg-[#0D655E] whitespace-nowrap shrink-0"
+                    >
+                      <MessageSquare className="h-3.5 w-3.5" />
+                      Copy Message & Open Comment to DM
+                    </a>
+                  )
+                )}
+                {peopleSearchUrl && !messengerUrl && (
+                  <a
+                    href={peopleSearchUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    onClick={() => void handleCopyForMessenger()}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-800 transition-colors hover:bg-slate-50 whitespace-nowrap shrink-0"
+                  >
+                    <Search className="h-3.5 w-3.5 text-[#0F766E]" />
+                    Find on Facebook
+                  </a>
+                )}
+              </div>
+              <p className="text-[11px] text-slate-500">
+                {messengerCopiedNotice
+                  ? 'Contract prep message copied to clipboard—press Ctrl+V inside Messenger.'
+                  : messengerUrl
+                    ? 'Clicking Message on Messenger copies your contract prep message and opens their direct m.me chat.'
+                    : 'No phone number listed—click above to copy the message and open their comment/profile, or paste their profile link below to generate a direct m.me link.'}
+              </p>
             </div>
           )}
 
@@ -345,24 +392,26 @@ export const LeadInspectorDrawer: React.FC<LeadInspectorDrawerProps> = ({
             )}
           </div>
 
-          {/* Pre-Filled WhatsApp / Egyptian Arabic Follow-up */}
+          {/* Pre-Filled WhatsApp / Messenger Follow-up */}
           <div>
             <div className="mb-1.5 flex items-center justify-between">
               <span className="text-xs font-medium text-slate-600">
-                {lead.phoneNumbers.length > 0
+                {hasPhone
                   ? 'Pre-filled WhatsApp Message Template'
-                  : 'Suggested Egyptian Arabic Reply'}
+                  : 'Pre-filled Messenger / Contract Prep Template'}
               </span>
               <div className="flex items-center gap-3">
-                {lead.phoneNumbers.length > 0 && (
-                  <button
-                    type="button"
-                    onClick={() => setWhatsappMessage(buildWhatsAppTemplate(lead))}
-                    className="text-xs font-medium text-slate-500 hover:text-slate-800"
-                  >
-                    Reset
-                  </button>
-                )}
+                <button
+                  type="button"
+                  onClick={() =>
+                    hasPhone
+                      ? setWhatsappMessage(buildWhatsAppTemplate(lead))
+                      : setMessengerMessage(buildMessengerTemplate(lead))
+                  }
+                  className="text-xs font-medium text-slate-500 hover:text-slate-800"
+                >
+                  Reset
+                </button>
                 <button
                   type="button"
                   onClick={handleCopyReply}
@@ -382,26 +431,25 @@ export const LeadInspectorDrawer: React.FC<LeadInspectorDrawerProps> = ({
                 </button>
               </div>
             </div>
-            {lead.phoneNumbers.length > 0 ? (
-              <textarea
-                rows={4}
-                dir="auto"
-                aria-label="Pre-filled WhatsApp message template"
-                value={whatsappMessage}
-                onChange={(e) => setWhatsappMessage(e.target.value)}
-                className="w-full rounded-xl border border-slate-200 bg-slate-50 p-3.5 text-sm leading-relaxed text-slate-800 focus:border-[#0F766E] focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#0F766E]/20"
-              />
-            ) : (
-              <div
-                dir="auto"
-                className="rounded-xl border border-slate-200 bg-slate-50 p-4 text-sm leading-relaxed text-slate-800"
-              >
-                {lead.suggestedReply}
-              </div>
-            )}
+            <textarea
+              rows={4}
+              dir="auto"
+              aria-label={
+                hasPhone
+                  ? 'Pre-filled WhatsApp message template'
+                  : 'Pre-filled Messenger message template'
+              }
+              value={hasPhone ? whatsappMessage : messengerMessage}
+              onChange={(e) =>
+                hasPhone
+                  ? setWhatsappMessage(e.target.value)
+                  : setMessengerMessage(e.target.value)
+              }
+              className="w-full rounded-xl border border-slate-200 bg-slate-50 p-3.5 text-sm leading-relaxed text-slate-800 focus:border-[#0F766E] focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#0F766E]/20"
+            />
           </div>
 
-          {/* Editable Notes & Phone Override */}
+          {/* Editable Notes & Contact Overrides */}
           <form onSubmit={handleSaveDetails} className="space-y-4 border-t border-slate-200 pt-5">
             <div>
               <label
@@ -417,6 +465,23 @@ export const LeadInspectorDrawer: React.FC<LeadInspectorDrawerProps> = ({
                 onChange={(e) => setPhoneInput(e.target.value)}
                 placeholder="e.g., 01012345678"
                 className="font-mono-tabular w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-[#0F766E] focus:outline-none focus:ring-2 focus:ring-[#0F766E]/20"
+              />
+            </div>
+
+            <div>
+              <label
+                htmlFor="inspector-profile-url-input"
+                className="mb-1.5 block text-xs font-medium text-slate-600"
+              >
+                Facebook Profile / Messenger Link (m.me)
+              </label>
+              <input
+                id="inspector-profile-url-input"
+                type="text"
+                value={profileUrlInput}
+                onChange={(e) => setProfileUrlInput(e.target.value)}
+                placeholder="https://www.facebook.com/username or https://m.me/username"
+                className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-[#0F766E] focus:outline-none focus:ring-2 focus:ring-[#0F766E]/20"
               />
             </div>
 

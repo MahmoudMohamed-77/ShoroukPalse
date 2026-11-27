@@ -34,6 +34,8 @@ export type SourceMethod =
   | 'file_import'
   | 'facebook_graph_api';
 
+export type AutoSyncStatus = 'idle' | 'success' | 'error' | 'needs_connector';
+
 export interface FacebookGroup {
   id: string;
   fbGroupId: string;
@@ -44,6 +46,18 @@ export interface FacebookGroup {
   createdAt: string;
   lastSyncedAt: string | null;
   totalCommentsScanned: number;
+  autoSyncEnabled: boolean;
+  syncIntervalMinutes: number;
+  lastAutoSyncStatus: AutoSyncStatus;
+  lastAutoSyncMessage: string;
+}
+
+export interface AutomationStatus {
+  hasGeminiKey: boolean;
+  hasFacebookCookie: boolean;
+  hasApifyToken: boolean;
+  hasFacebookToken: boolean;
+  hasWebhookSecret: boolean;
 }
 
 export interface LeadRecord {

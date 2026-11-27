@@ -5,19 +5,27 @@ import {
   ExternalLink,
   FolderKanban,
   Menu,
+  MessageSquare,
   MessageSquarePlus,
   Phone,
   Plus,
+  RefreshCw,
   Search,
   Users,
   X,
 } from 'lucide-react';
 import { AddGroupModal } from './components/AddGroupModal';
+import { AutomationCenter } from './components/AutomationCenter';
 import { ExtractStudio } from './components/ExtractStudio';
 import { GroupsDirectory } from './components/GroupsDirectory';
 import { LeadInspectorDrawer } from './components/LeadInspectorDrawer';
 import { MarketInsights } from './components/MarketInsights';
+import {
+  buildMessengerTemplate,
+  buildPreparedMessengerUrl,
+} from './lib/messenger';
 import type {
+  AutomationStatus,
   ExtractionBatch,
   FacebookGroup,
   LeadRecord,
@@ -25,11 +33,12 @@ import type {
   WorkspacePayload,
 } from './types/lead';
 
-type ActiveSection = 'pipeline' | 'extract' | 'groups' | 'insights';
+type ActiveSection = 'pipeline' | 'automation' | 'extract' | 'groups' | 'insights';
 type SegmentFilter = 'qualified' | 'hot' | 'phones' | 'new' | 'brokers';
 
 const SECTION_LABELS: Record<ActiveSection, string> = {
   pipeline: 'Lead Pipeline',
+  automation: 'Automation',
   extract: 'Extract Comments',
   groups: 'Facebook Groups',
   insights: 'Market Insights',
@@ -42,6 +51,8 @@ export default function App() {
   const [groups, setGroups] = useState<FacebookGroup[]>([]);
   const [leads, setLeads] = useState<LeadRecord[]>([]);
   const [batches, setBatches] = useState<ExtractionBatch[]>([]);
+  const [automationStatus, setAutomationStatus] =
+    useState<AutomationStatus | null>(null);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
 
@@ -58,14 +69,21 @@ export default function App() {
     setLoading(true);
     setLoadError(null);
     try {
-      const res = await fetch('/api/workspace');
-      const data = (await res.json()) as WorkspacePayload & { error?: string };
-      if (!res.ok) {
+      const [wsRes, autoRes] = await Promise.all([
+        fetch('/api/workspace'),
+        fetch('/api/automation/status'),
+      ]);
+      const data = (await wsRes.json()) as WorkspacePayload & { error?: string };
+      if (!wsRes.ok) {
         throw new Error(data.error || 'Failed to load workspace.');
       }
       setGroups(data.groups ?? []);
       setLeads(data.leads ?? []);
       setBatches(data.batches ?? []);
+      if (autoRes.ok) {
+        const autoData = (await autoRes.json()) as AutomationStatus;
+        setAutomationStatus(autoData);
+      }
     } catch (err) {
       setLoadError(
         err instanceof Error ? err.message : 'Unable to reach server.'
@@ -78,6 +96,20 @@ export default function App() {
   useEffect(() => {
     void fetchWorkspace();
   }, [fetchWorkspace]);
+
+  useEffect(() => {
+    if (loading || leads.length === 0) return;
+    const params = new URLSearchParams(window.location.search);
+    const prepareLeadId = params.get('prepareLead');
+    if (prepareLeadId && leads.some((l) => l.id === prepareLeadId)) {
+      setSelectedLeadId(prepareLeadId);
+      setSection('pipeline');
+      params.delete('prepareLead');
+      const nextSearch = params.toString();
+      const nextUrl = `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}`;
+      window.history.replaceState({}, '', nextUrl);
+    }
+  }, [loading, leads]);
 
   const qualifiedLeads = useMemo(
     () => leads.filter((l) => !l.isBrokerOrSpam),
@@ -204,6 +236,7 @@ export default function App() {
       brokerNotes?: string;
       phoneText?: string;
       postUrl?: string;
+      authorProfileUrl?: string;
     }
   ) => {
     const res = await fetch(`/api/leads/${leadId}`, {
@@ -231,6 +264,12 @@ export default function App() {
     }
   };
 
+  const handleGroupUpdated = (updated: FacebookGroup) => {
+    setGroups((prev) =>
+      prev.map((g) => (g.id === updated.id ? updated : g))
+    );
+  };
+
   const navItems: Array<{
     id: ActiveSection;
     label: string;
@@ -242,6 +281,12 @@ export default function App() {
       label: 'Lead Pipeline',
       icon: Users,
       count: qualifiedLeads.length,
+    },
+    {
+      id: 'automation',
+      label: 'Automation',
+      icon: RefreshCw,
+      count: groups.filter((g) => g.autoSyncEnabled).length,
     },
     {
       id: 'extract',
@@ -265,6 +310,11 @@ export default function App() {
     groupFilter === 'all'
       ? '/api/leads/export.csv'
       : `/api/leads/export.csv?groupId=${encodeURIComponent(groupFilter)}`;
+
+  const outreachHtmlUrl =
+    groupFilter === 'all'
+      ? '/api/leads/export.html'
+      : `/api/leads/export.html?groupId=${encodeURIComponent(groupFilter)}`;
 
   return (
     <div className="flex min-h-screen bg-[#F8FAFC] text-[#0F172A]">
@@ -312,13 +362,20 @@ export default function App() {
           })}
         </nav>
 
-        <div className="border-t border-slate-200 p-4">
+        <div className="space-y-2 border-t border-slate-200 p-4">
           <a
             href={exportUrl}
             className="flex w-full items-center justify-center gap-2 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 whitespace-nowrap shrink-0"
           >
             <Download className="h-3.5 w-3.5" />
             Export Leads CSV
+          </a>
+          <a
+            href={outreachHtmlUrl}
+            className="flex w-full items-center justify-center gap-2 rounded-lg bg-[#0F766E]/10 px-3 py-2 text-xs font-medium text-[#0F766E] transition-colors hover:bg-[#0F766E]/15 whitespace-nowrap shrink-0"
+          >
+            <MessageSquare className="h-3.5 w-3.5" />
+            Export Messenger Sheet
           </a>
         </div>
       </aside>
@@ -682,11 +739,46 @@ export default function App() {
                                 <Phone className="h-3.5 w-3.5" />
                                 {lead.phoneNumbers[0]}
                               </span>
-                            ) : (
-                              <span className="text-xs text-slate-500">
-                                {lead.contactChannel}
-                              </span>
-                            )}
+                            ) : (() => {
+                              const preparedMsg = buildMessengerTemplate(lead);
+                              const messengerHref = buildPreparedMessengerUrl(
+                                lead.authorProfileUrl,
+                                preparedMsg
+                              );
+                              const dmHref =
+                                messengerHref ||
+                                (lead.commentUrl &&
+                                /^https?:\/\//i.test(lead.commentUrl)
+                                  ? lead.commentUrl
+                                  : lead.postUrl &&
+                                      /^https?:\/\//i.test(lead.postUrl)
+                                    ? lead.postUrl
+                                    : null);
+                              if (!dmHref) {
+                                return (
+                                  <span className="text-xs text-slate-500">
+                                    {lead.contactChannel}
+                                  </span>
+                                );
+                              }
+                              return (
+                                <a
+                                  href={dmHref}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    void navigator.clipboard
+                                      ?.writeText(preparedMsg)
+                                      .catch(() => {});
+                                  }}
+                                  className="inline-flex items-center gap-1.5 text-xs font-medium text-[#0F766E] hover:underline"
+                                >
+                                  <MessageSquare className="h-3.5 w-3.5" />
+                                  {messengerHref ? 'Messenger' : 'DM via Comment'}
+                                </a>
+                              );
+                            })()}
                           </td>
 
                           <td className="px-6 py-3.5 text-right align-top whitespace-nowrap">
@@ -715,6 +807,16 @@ export default function App() {
             </div>
           )}
 
+          {section === 'automation' && (
+            <AutomationCenter
+              groups={groups}
+              status={automationStatus}
+              onGroupUpdated={handleGroupUpdated}
+              onSyncedLeads={handleExtracted}
+              onOpenAddGroup={() => setAddGroupOpen(true)}
+            />
+          )}
+
           {section === 'extract' && (
             <ExtractStudio
               groups={groups}
@@ -722,6 +824,7 @@ export default function App() {
               onOpenAddGroup={() => setAddGroupOpen(true)}
               onGroupCreated={handleGroupCreated}
               onExtracted={handleExtracted}
+              onOpenAutomation={() => setSection('automation')}
               onViewPipeline={(groupId) => {
                 if (groupId) setGroupFilter(groupId);
                 setSegmentFilter('qualified');

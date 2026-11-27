@@ -234,14 +234,33 @@ Rules:
 6. Skip empty or purely emoji-only noise unless it's a comment on a listing asking for details ("بكم", "التفاصيل", "مهتم", "؟"). If someone just writes "التفاصيل" or "بكام" on a specific postContext, use the postContext to infer the compound, propertyType, and temperature="Warm" or "Cold".
 7. Write suggestedReply in warm, professional Egyptian Arabic suitable for replying on Facebook or WhatsApp (concise, 1-2 sentences, no fake promises).`;
 
-async function callGeminiWithRetry(promptText: string): Promise<string> {
+function isQuotaError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return (
+    msg.includes('429') ||
+    msg.includes('RESOURCE_EXHAUSTED') ||
+    msg.toLowerCase().includes('quota')
+  );
+}
+
+function isAuthOrBadRequestError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return (
+    msg.includes('400') ||
+    msg.includes('403') ||
+    msg.includes('API_KEY_INVALID') ||
+    msg.includes('PERMISSION_DENIED')
+  );
+}
+
+async function generateWithModel(model: string, promptText: string): Promise<string> {
   const ai = getGeminiClient();
   let lastError: unknown;
 
-  for (let attempt = 0; attempt < 3; attempt++) {
+  for (let attempt = 0; attempt < 2; attempt++) {
     try {
       const response = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
+        model,
         contents: promptText,
         config: {
           systemInstruction: SYSTEM_INSTRUCTION,
@@ -255,19 +274,43 @@ async function callGeminiWithRetry(promptText: string): Promise<string> {
       return response.text ?? '{"commentsDetectedCount":0,"leads":[]}';
     } catch (err) {
       lastError = err;
-      const msg = err instanceof Error ? err.message : String(err);
-      if (
-        msg.includes('400') ||
-        msg.includes('403') ||
-        msg.includes('API_KEY_INVALID') ||
-        msg.includes('PERMISSION_DENIED')
-      ) {
+      if (isAuthOrBadRequestError(err) || isQuotaError(err)) {
         throw err;
       }
-      if (attempt < 2) {
-        await new Promise((r) => setTimeout(r, 700 * (attempt + 1)));
+      if (attempt < 1) {
+        await new Promise((r) => setTimeout(r, 700));
       }
     }
+  }
+
+  throw lastError instanceof Error
+    ? lastError
+    : new Error('Gemini lead extraction request failed.');
+}
+
+async function callGeminiWithRetry(promptText: string): Promise<string> {
+  const models = ['gemini-4-hydrogen', 'gemini-3.1-flash-lite'];
+  let lastError: unknown;
+
+  for (const model of models) {
+    try {
+      return await generateWithModel(model, promptText);
+    } catch (err) {
+      lastError = err;
+      if (isAuthOrBadRequestError(err)) {
+        throw err;
+      }
+      if (!isQuotaError(err)) {
+        throw err;
+      }
+      // On 429 / RESOURCE_EXHAUSTED, try the next free-tier Gemini model
+    }
+  }
+
+  if (isQuotaError(lastError)) {
+    throw new Error(
+      'Daily free-tier Gemini API quota exceeded (429). Please retry after quota resets or attach a billing-enabled Gemini API key in Settings > Secrets.'
+    );
   }
 
   throw lastError instanceof Error

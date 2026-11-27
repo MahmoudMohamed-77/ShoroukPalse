@@ -1,6 +1,8 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import type {
+  AutoSyncStatus,
+  CommentInputItem,
   ExtractionBatch,
   FacebookGroup,
   LeadRecord,
@@ -28,13 +30,29 @@ async function ensureStoreFile(): Promise<void> {
   }
 }
 
+function normalizeGroup(group: FacebookGroup): FacebookGroup {
+  return {
+    ...group,
+    autoSyncEnabled: Boolean(group.autoSyncEnabled),
+    syncIntervalMinutes:
+      typeof group.syncIntervalMinutes === 'number' &&
+      group.syncIntervalMinutes >= 5
+        ? group.syncIntervalMinutes
+        : 30,
+    lastAutoSyncStatus: group.lastAutoSyncStatus ?? 'idle',
+    lastAutoSyncMessage: group.lastAutoSyncMessage ?? '',
+  };
+}
+
 export async function readStore(): Promise<WorkspacePayload> {
   await ensureStoreFile();
   try {
     const raw = await fs.readFile(STORE_PATH, 'utf8');
     const parsed = JSON.parse(raw) as Partial<WorkspacePayload>;
     return {
-      groups: Array.isArray(parsed.groups) ? parsed.groups : [],
+      groups: Array.isArray(parsed.groups)
+        ? parsed.groups.map(normalizeGroup)
+        : [],
       leads: Array.isArray(parsed.leads) ? parsed.leads : [],
       batches: Array.isArray(parsed.batches) ? parsed.batches : [],
     };
@@ -158,6 +176,7 @@ export async function updateLead(
     brokerNotes?: string;
     phoneNumbers?: string[];
     postUrl?: string;
+    authorProfileUrl?: string;
   }
 ): Promise<LeadRecord | null> {
   return mutateStore((store) => {
@@ -176,6 +195,10 @@ export async function updateLead(
           : lead.phoneNumbers,
         postUrl:
           typeof patch.postUrl === 'string' ? patch.postUrl : lead.postUrl,
+        authorProfileUrl:
+          typeof patch.authorProfileUrl === 'string'
+            ? patch.authorProfileUrl
+            : lead.authorProfileUrl,
       };
       return updated;
     });
@@ -194,5 +217,89 @@ export async function deleteLead(leadId: string): Promise<boolean> {
       next: { ...store, leads },
       result: leads.length < before,
     };
+  });
+}
+
+export async function updateGroupAutomation(
+  groupId: string,
+  patch: {
+    autoSyncEnabled?: boolean;
+    syncIntervalMinutes?: number;
+  }
+): Promise<FacebookGroup | null> {
+  return mutateStore((store) => {
+    let updated: FacebookGroup | null = null;
+    const groups = store.groups.map((g) => {
+      if (g.id !== groupId) return g;
+      updated = {
+        ...g,
+        autoSyncEnabled:
+          typeof patch.autoSyncEnabled === 'boolean'
+            ? patch.autoSyncEnabled
+            : g.autoSyncEnabled,
+        syncIntervalMinutes:
+          typeof patch.syncIntervalMinutes === 'number'
+            ? Math.min(Math.max(patch.syncIntervalMinutes, 5), 1440)
+            : g.syncIntervalMinutes,
+      };
+      return updated;
+    });
+    return {
+      next: { ...store, groups },
+      result: updated,
+    };
+  });
+}
+
+export async function recordGroupSyncStatus(
+  groupId: string,
+  status: AutoSyncStatus,
+  message: string,
+  updateLastSyncedAt = false
+): Promise<void> {
+  await mutateStore((store) => {
+    const now = new Date().toISOString();
+    const groups = store.groups.map((g) =>
+      g.id === groupId
+        ? {
+            ...g,
+            lastAutoSyncStatus: status,
+            lastAutoSyncMessage: message.slice(0, 300),
+            lastSyncedAt: updateLastSyncedAt ? now : g.lastSyncedAt,
+          }
+        : g
+    );
+    return {
+      next: { ...store, groups },
+      result: undefined,
+    };
+  });
+}
+
+export async function filterUnseenComments(
+  groupId: string,
+  comments: CommentInputItem[]
+): Promise<CommentInputItem[]> {
+  const store = await readStore();
+  const existingKeys = new Set(
+    store.leads
+      .filter((l) => l.groupId === groupId)
+      .map(
+        (l) =>
+          `${l.authorName.trim().toLowerCase()}::${l.rawComment.trim().toLowerCase()}`
+      )
+  );
+
+  const batchSeen = new Set<string>();
+  return comments.filter((c) => {
+    const author = (c.authorName || 'Facebook Member').trim().toLowerCase();
+    const text = c.text.trim().toLowerCase();
+    if (!text) return false;
+    const key = `${author}::${text}`;
+    if (existingKeys.has(key) || batchSeen.has(key)) {
+      return false;
+    }
+    batchSeen.add(key);
+    return true;
   });
 }

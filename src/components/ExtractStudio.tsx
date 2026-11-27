@@ -1,6 +1,10 @@
 import React, { useState } from 'react';
 import {
   ArrowRight,
+  Check,
+  Code2,
+  Copy,
+  ExternalLink,
   FileUp,
   Globe,
   Loader2,
@@ -31,9 +35,148 @@ interface ExtractStudioProps {
     group: FacebookGroup;
   }) => void;
   onViewPipeline: (groupId?: string) => void;
+  onOpenAutomation?: () => void;
 }
 
-type IngestionMode = 'paste' | 'upload' | 'graph_api';
+type IngestionMode = 'collector' | 'paste' | 'upload' | 'graph_api';
+
+const FB_COLLECTOR_SCRIPT = `(() => {
+  const results = [];
+  const seen = new Set();
+  const cleanUrl = (u) => (u ? String(u).split('&__cft__')[0].split('?__cft__')[0] : '');
+  const cleanProfileUrl = (el) => {
+    if (!el) return '';
+    const link = el.closest ? el.closest('a[href]') : null;
+    const raw = (link && link.href) || el.href || '';
+    if (!raw || !/facebook\\.com/i.test(raw)) return '';
+    if (/profile\\.php/i.test(raw)) {
+      const m = raw.match(/https?:\\/\\/[^/]+\\/profile\\.php\\?id=\\d+/i);
+      return m ? m[0] : '';
+    }
+    const u = raw.split('?')[0];
+    if (/\\/(posts|permalink|reel|watch|photo|events|marketplace|hashtag)\\b/i.test(u)) return '';
+    if (/\\/groups\\/[^/]+\\/?$/i.test(u)) return '';
+    return u;
+  };
+  const pushItem = (authorName, authorProfileUrl, text, postContext, postUrl, commentUrl) => {
+    const cleanText = String(text || '').replace(/\\s+/g, ' ').trim();
+    const cleanAuthor = String(authorName || 'Facebook Member').replace(/\\s+/g, ' ').trim() || 'Facebook Member';
+    if (cleanText.length < 12) return;
+    if (/^(Write a public comment|Sell Something|Public group|About|Recent media|See all|Join group)/i.test(cleanText)) return;
+    const key = cleanAuthor.toLowerCase() + '::' + cleanText.slice(0, 120).toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    results.push({
+      authorName: cleanAuthor,
+      authorProfileUrl: cleanUrl(authorProfileUrl),
+      text: cleanText,
+      postContext: String(postContext || '').slice(0, 200),
+      postUrl: cleanUrl(postUrl) || location.href.split('?')[0],
+      commentUrl: cleanUrl(commentUrl) || cleanUrl(postUrl) || location.href.split('?')[0],
+      timestamp: 'Live FB Tab',
+    });
+  };
+
+  // 1. Visible comments (by role="article" OR comment_id= permalink)
+  const commentNodes = new Set(
+    Array.from(document.querySelectorAll('[role="article"]')).filter((el) => {
+      const parent = el.parentElement && el.parentElement.closest('[role="article"]');
+      return Boolean(parent) || /comment|reply|تعليق|رد/i.test(el.getAttribute('aria-label') || '');
+    })
+  );
+  for (const link of document.querySelectorAll('a[href*="comment_id="]')) {
+    const box = link.closest('[role="article"], div[aria-label]') || link.closest('ul > li') || (link.parentElement && link.parentElement.parentElement && link.parentElement.parentElement.parentElement);
+    if (box) commentNodes.add(box);
+  }
+  for (const el of commentNodes) {
+    const postRoot = (el.parentElement && el.parentElement.closest('[aria-posinset], [role="article"], [data-pagelet*="FeedUnit"], [role="feed"] > div')) || el.parentElement || document;
+    const postLinkEl = postRoot.querySelector('a[href*="/posts/"], a[href*="/permalink/"], a[href*="story_fbid"], a[href*="multi_permalinks"]');
+    const postUrl = postLinkEl ? postLinkEl.href.split('?')[0] : location.href.split('?')[0];
+    const commentLinkEl = el.querySelector('a[href*="comment_id="]');
+    const commentUrl = commentLinkEl ? commentLinkEl.href : postUrl;
+    const authorEl = el.querySelector('a[role="link"] span, h3 a, h4 a, strong');
+    const authorName = (authorEl && authorEl.textContent) || 'Facebook Member';
+    const authorProfileUrl = cleanProfileUrl(authorEl) || cleanProfileUrl(el.querySelector('a[href*="/user/"], a[href*="profile.php"], a[role="link"]'));
+    const text = Array.from(el.querySelectorAll('div[dir="auto"], span[dir="auto"]'))
+      .map((n) => n.textContent.trim())
+      .filter((t) => t.length > 2 && t !== authorName && !/^(Like|Reply|Share|See more|See original|Rate this translation|أعجبني|رد|مشاركة|عرض المزيد)$/i.test(t))
+      .join(' ');
+    const postTextEl = postRoot.querySelector('[data-ad-rendering-role="story_message"], [data-ad-preview="message"], [data-ad-comet-preview="message"]');
+    pushItem(authorName, authorProfileUrl, text, postTextEl ? postTextEl.textContent : '', postUrl, commentUrl);
+  }
+
+  // 2. Visible feed posts (works on modern Comet feeds & buy_sell_discussion without role="article")
+  const feedCards = new Set();
+  for (const el of document.querySelectorAll('[role="feed"] > div, [aria-posinset], [data-pagelet*="FeedUnit"], [role="article"]')) {
+    if (!(el.parentElement && el.parentElement.closest('[role="article"]'))) feedCards.add(el);
+  }
+  for (const msgEl of document.querySelectorAll('[data-ad-rendering-role="story_message"], [data-ad-preview="message"], [data-ad-comet-preview="message"]')) {
+    const card = msgEl.closest('[aria-posinset], [data-pagelet*="FeedUnit"], [role="feed"] > div, [role="article"]') || (msgEl.parentElement && msgEl.parentElement.parentElement && msgEl.parentElement.parentElement.parentElement);
+    if (card) feedCards.add(card);
+  }
+  const mainRoot = document.querySelector('[role="main"]') || document.body;
+  if (feedCards.size === 0 && mainRoot) {
+    for (const d of mainRoot.querySelectorAll('div[dir="auto"]')) {
+      const txt = d.textContent.trim();
+      if (txt.length >= 35 && !d.closest('[role="complementary"]')) {
+        const card = d.closest('div[class]') && d.parentElement && d.parentElement.parentElement && d.parentElement.parentElement.parentElement;
+        if (card && !card.closest('[role="complementary"]')) feedCards.add(card);
+      }
+    }
+  }
+  for (const card of feedCards) {
+    if (card.closest('[role="complementary"]')) continue;
+    const postLinkEl = card.querySelector('a[href*="/posts/"], a[href*="/permalink/"], a[href*="story_fbid"], a[href*="multi_permalinks"]');
+    const postUrl = postLinkEl ? postLinkEl.href.split('?')[0] : location.href.split('?')[0];
+    const authorEl = card.querySelector('[data-ad-rendering-role="profile_name"] a, [data-ad-rendering-role="profile_name"], h2 a, h3 a, h4 a, strong a, a[role="link"] span');
+    const authorName = (authorEl && authorEl.textContent) || 'Facebook Member';
+    const authorProfileUrl = cleanProfileUrl(authorEl) || cleanProfileUrl(card.querySelector('a[href*="/user/"], a[href*="profile.php"], h2 a, h3 a'));
+    const msgRoot = card.querySelector('[data-ad-rendering-role="story_message"], [data-ad-preview="message"], [data-ad-comet-preview="message"]') || card;
+    const text = Array.from(msgRoot.querySelectorAll('div[dir="auto"]'))
+      .filter((n) => {
+        const art = n.closest('[role="article"]');
+        return !art || art === card;
+      })
+      .map((n) => n.textContent.trim())
+      .filter((t) => t.length > 6 && t !== authorName && !/^(Like|Comment|Share|Message|See more|See original|Rate this translation|Write a public comment|أعجبني|تعليق|مشاركة|عرض المزيد)/i.test(t))
+      .slice(0, 8)
+      .join(' ');
+    pushItem(authorName, authorProfileUrl, text, 'Group Post', postUrl, postUrl);
+  }
+
+  // 3. Embedded Facebook Relay JSON payloads (<script type="application/json">)
+  const walkRelay = (node, ctx, depth) => {
+    if (depth > 28 || !node || typeof node !== 'object') return;
+    if (Array.isArray(node)) { for (const x of node) walkRelay(x, ctx, depth + 1); return; }
+    let nextCtx = ctx;
+    const sUrl = (node.story && (node.story.wwwURL || node.story.url)) || node.wwwURL || node.permalink_url || '';
+    const sMsg = (node.story && node.story.message && node.story.message.text) || (node.__typename === 'Story' && node.message && node.message.text) || '';
+    if (sUrl || sMsg) nextCtx = { postUrl: sUrl || ctx.postUrl, postContext: sMsg || ctx.postContext };
+    const aName = node.author && typeof node.author.name === 'string' ? node.author.name : '';
+    const aUrl = (node.author && (node.author.url || (node.author.id ? 'https://www.facebook.com/' + node.author.id : ''))) || '';
+    const cText = (node.preferred_body && node.preferred_body.text) || (node.body && node.body.text) || '';
+    if (cText && (node.__typename === 'Comment' || (aName && (node.comment_rendering_instance || node.legacy_fbid)))) {
+      pushItem(aName, aUrl, cText, nextCtx.postContext, nextCtx.postUrl, node.url || node.permalink_url || nextCtx.postUrl);
+    } else if (node.__typename === 'Story' && sMsg) {
+      const actor = node.actors && node.actors[0];
+      const sAuthor = (actor && actor.name) || aName || 'Facebook Member';
+      const sAuthorUrl = (actor && (actor.url || (actor.id ? 'https://www.facebook.com/' + actor.id : ''))) || aUrl;
+      pushItem(sAuthor, sAuthorUrl, sMsg, 'Group Post', sUrl || nextCtx.postUrl, sUrl || nextCtx.postUrl);
+    }
+    for (const v of Object.values(node)) { if (v && typeof v === 'object') walkRelay(v, nextCtx, depth + 1); }
+  };
+  for (const s of document.querySelectorAll('script[type="application/json"]')) {
+    const raw = (s.textContent || '').trim();
+    if (raw.length < 30 || (!raw.includes('"Comment"') && !raw.includes('"Story"') && !raw.includes('"preferred_body"'))) continue;
+    try { walkRelay(JSON.parse(raw), { postUrl: location.href.split('?')[0], postContext: '' }, 0); } catch (e) {}
+  }
+
+  const out = JSON.stringify(results, null, 2);
+  window.__shoroukLeads = results;
+  try { if (typeof copy === 'function') copy(out); else if (navigator.clipboard) navigator.clipboard.writeText(out); } catch (e) {}
+  console.log('ShoroukPulse collected ' + results.length + ' items! Paste into ShoroukPulse.');
+  return results.length + ' items copied';
+})();`;
 
 function parseUploadedFileContent(
   filename: string,
@@ -102,21 +245,22 @@ export const ExtractStudio: React.FC<ExtractStudioProps> = ({
   onGroupCreated,
   onExtracted,
   onViewPipeline,
+  onOpenAutomation,
 }) => {
   const [selectedGroupId, setSelectedGroupId] = useState<string>(
     initialGroupId || groups[0]?.id || ''
   );
-  const [mode, setMode] = useState<IngestionMode>('paste');
+  const [mode, setMode] = useState<IngestionMode>('collector');
   const [postContext, setPostContext] = useState('');
   const [postUrl, setPostUrl] = useState('');
   const [rawText, setRawText] = useState('');
+  const [collectorText, setCollectorText] = useState('');
+  const [copiedScript, setCopiedScript] = useState(false);
   const [uploadedFileName, setUploadedFileName] = useState('');
   const [uploadedPayload, setUploadedPayload] = useState<{
     rawText?: string;
     comments?: CommentInputItem[];
   } | null>(null);
-  const [graphToken, setGraphToken] = useState('');
-  const [graphLimit, setGraphLimit] = useState(15);
 
   const [isExtracting, setIsExtracting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -193,26 +337,18 @@ export const ExtractStudio: React.FC<ExtractStudioProps> = ({
     setIsExtracting(true);
     try {
       if (mode === 'graph_api') {
-        if (!graphToken.trim()) {
-          throw new Error('Enter a valid Facebook Graph API access token.');
-        }
-        const res = await fetch(`/api/groups/${activeGroup.id}/sync-facebook`, {
+        const res = await fetch(`/api/groups/${activeGroup.id}/sync-now`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            accessToken: graphToken.trim(),
-            limit: graphLimit,
-          }),
         });
         const data = (await res.json()) as {
+          status?: 'success' | 'needs_connector' | 'error';
           addedLeads?: LeadRecord[];
           batch?: ExtractionBatch | null;
-          duplicatesSkipped?: number;
           message?: string;
           error?: string;
         };
         if (!res.ok) {
-          throw new Error(data.error || 'Facebook Graph API sync failed.');
+          throw new Error(data.error || 'Automated group sync failed.');
         }
 
         const added = data.addedLeads ?? [];
@@ -224,12 +360,13 @@ export const ExtractStudio: React.FC<ExtractStudioProps> = ({
         setLastResult({
           batch: data.batch ?? null,
           addedCount: added.length,
-          duplicatesSkipped: data.duplicatesSkipped ?? 0,
+          duplicatesSkipped: 0,
           groupId: activeGroup.id,
           notice: data.message,
         });
-        setGraphToken('');
       } else {
+        const activeRawText = mode === 'collector' ? collectorText : rawText;
+
         const payload =
           mode === 'upload'
             ? {
@@ -243,14 +380,16 @@ export const ExtractStudio: React.FC<ExtractStudioProps> = ({
                 groupId: activeGroup.id,
                 postContext,
                 postUrl,
-                rawText,
+                rawText: activeRawText,
                 sourceMethod: 'pasted_thread',
               };
 
-        if (
-          mode === 'paste' &&
-          !rawText.trim()
-        ) {
+        if (mode === 'collector' && !collectorText.trim()) {
+          throw new Error(
+            'Run the collector script on your open Facebook group tab and paste the copied JSON here.'
+          );
+        }
+        if (mode === 'paste' && !rawText.trim()) {
           throw new Error('Paste Facebook group comments before running extraction.');
         }
         if (mode === 'upload' && !uploadedPayload) {
@@ -310,7 +449,7 @@ export const ExtractStudio: React.FC<ExtractStudioProps> = ({
             onClick={handleLoadSample}
             className="rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 whitespace-nowrap shrink-0"
           >
-            Insert Realistic Shorouk Thread
+            Load Demo Test Thread
           </button>
         </div>
 
@@ -364,11 +503,23 @@ export const ExtractStudio: React.FC<ExtractStudioProps> = ({
               <span className="mb-1.5 block text-sm font-medium text-slate-700">
                 Ingestion Source
               </span>
-              <div className="grid grid-cols-3 gap-1 rounded-lg bg-slate-100 p-1">
+              <div className="grid grid-cols-2 gap-1 rounded-lg bg-slate-100 p-1 sm:grid-cols-4">
+                <button
+                  type="button"
+                  onClick={() => setMode('collector')}
+                  className={`inline-flex items-center justify-center gap-1.5 rounded-md px-2.5 py-2 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                    mode === 'collector'
+                      ? 'bg-white text-slate-900 shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  <Code2 className="h-3.5 w-3.5" />
+                  FB Tab Collector
+                </button>
                 <button
                   type="button"
                   onClick={() => setMode('paste')}
-                  className={`inline-flex items-center justify-center gap-2 rounded-md px-3 py-2 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                  className={`inline-flex items-center justify-center gap-1.5 rounded-md px-2.5 py-2 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
                     mode === 'paste'
                       ? 'bg-white text-slate-900 shadow-xs'
                       : 'text-slate-600 hover:text-slate-900'
@@ -380,32 +531,118 @@ export const ExtractStudio: React.FC<ExtractStudioProps> = ({
                 <button
                   type="button"
                   onClick={() => setMode('upload')}
-                  className={`inline-flex items-center justify-center gap-2 rounded-md px-3 py-2 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                  className={`inline-flex items-center justify-center gap-1.5 rounded-md px-2.5 py-2 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
                     mode === 'upload'
                       ? 'bg-white text-slate-900 shadow-xs'
                       : 'text-slate-600 hover:text-slate-900'
                   }`}
                 >
                   <FileUp className="h-3.5 w-3.5" />
-                  Upload JSON / CSV
+                  Upload File
                 </button>
                 <button
                   type="button"
                   onClick={() => setMode('graph_api')}
-                  className={`inline-flex items-center justify-center gap-2 rounded-md px-3 py-2 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                  className={`inline-flex items-center justify-center gap-1.5 rounded-md px-2.5 py-2 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
                     mode === 'graph_api'
                       ? 'bg-white text-slate-900 shadow-xs'
                       : 'text-slate-600 hover:text-slate-900'
                   }`}
                 >
                   <Globe className="h-3.5 w-3.5" />
-                  Graph API Sync
+                  Cloud Auto-Sync
                 </button>
               </div>
             </div>
           </div>
 
-          {mode !== 'graph_api' && (
+          {mode === 'collector' && (
+            <div className="space-y-4 rounded-xl border border-slate-200 bg-slate-50/70 p-5">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div>
+                  <h3 className="text-sm font-semibold text-slate-900">
+                    Pull Real Comments & Post Links from Your Open Facebook Group Tab
+                  </h3>
+                  <p className="mt-1 text-xs leading-relaxed text-slate-600">
+                    Facebook blocks unauthenticated server scraping behind a login wall. Use this read-only collector inside your logged-in browser tab to capture real comments and their exact post/ad URLs:
+                  </p>
+                </div>
+                {activeGroup && (
+                  <a
+                    href={activeGroup.url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-[#0F766E] transition-colors hover:bg-slate-50 whitespace-nowrap shrink-0"
+                  >
+                    Open Selected Group
+                    <ExternalLink className="h-3.5 w-3.5" />
+                  </a>
+                )}
+              </div>
+
+              <ol className="space-y-1.5 text-xs text-slate-700">
+                <li>1. On the Facebook group page, scroll down and click to expand the comments on the posts you want to scan.</li>
+                <li>2. Press <span className="font-mono-tabular font-semibold">F12</span>, switch from <span className="font-semibold">Inspector</span> to the <span className="font-semibold">Console</span> tab, type <span className="font-mono-tabular font-semibold">allow pasting</span> + Enter (first time in Firefox/Chrome), then paste the script and press Enter.</li>
+                <li>3. Paste the copied JSON into the box below and click <span className="font-semibold">Extract Lead Intelligence</span>.</li>
+              </ol>
+
+              <div className="flex items-center justify-between gap-3 rounded-lg border border-slate-200 bg-white px-3.5 py-2.5">
+                <code className="font-mono-tabular truncate text-xs text-slate-600">
+                  {FB_COLLECTOR_SCRIPT.slice(0, 110)}...
+                </code>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    try {
+                      await navigator.clipboard.writeText(FB_COLLECTOR_SCRIPT);
+                      setCopiedScript(true);
+                      setTimeout(() => setCopiedScript(false), 1800);
+                    } catch {
+                      // Clipboard blocked
+                    }
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-md bg-slate-900 px-3 py-1.5 text-xs font-medium text-white transition-colors hover:bg-slate-800 whitespace-nowrap shrink-0"
+                >
+                  {copiedScript ? (
+                    <>
+                      <Check className="h-3.5 w-3.5" />
+                      Copied Script
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="h-3.5 w-3.5" />
+                      Copy Collector Script
+                    </>
+                  )}
+                </button>
+              </div>
+
+              <div>
+                <div className="mb-1.5 flex items-center justify-between">
+                  <label
+                    htmlFor="collector-json-textarea"
+                    className="block text-sm font-medium text-slate-700"
+                  >
+                    Collected Group Comments JSON
+                  </label>
+                  <span className="font-mono-tabular text-xs text-slate-500">
+                    {collectorText.length.toLocaleString()} chars
+                  </span>
+                </div>
+                <textarea
+                  id="collector-json-textarea"
+                  rows={7}
+                  dir="auto"
+                  value={collectorText}
+                  onChange={(e) => setCollectorText(e.target.value)}
+                  placeholder='Paste the JSON copied from your Facebook group tab here (e.g. [{"authorName":"...","text":"...","postUrl":"https://www.facebook.com/groups/..."}])'
+                  className="font-mono-tabular w-full rounded-lg border border-slate-300 bg-white p-3.5 text-xs leading-relaxed text-slate-900 placeholder:text-slate-400 focus:border-[#0F766E] focus:outline-none focus:ring-2 focus:ring-[#0F766E]/20"
+                />
+              </div>
+            </div>
+          )}
+
+          {(mode === 'paste' || mode === 'upload') && (
             <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
               <div>
                 <label
@@ -492,49 +729,32 @@ export const ExtractStudio: React.FC<ExtractStudioProps> = ({
           )}
 
           {mode === 'graph_api' && (
-            <div className="space-y-4 rounded-lg border border-slate-200 bg-slate-50 p-5">
-              <div className="grid grid-cols-1 gap-4 md:grid-cols-4">
-                <div className="md:col-span-3">
-                  <label
-                    htmlFor="fb-graph-token"
-                    className="mb-1.5 block text-sm font-medium text-slate-700"
-                  >
-                    Facebook Graph API Access Token
-                  </label>
-                  <input
-                    id="fb-graph-token"
-                    type="password"
-                    value={graphToken}
-                    onChange={(e) => setGraphToken(e.target.value)}
-                    placeholder="EAAG..."
-                    className="w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 focus:border-[#0F766E] focus:outline-none focus:ring-2 focus:ring-[#0F766E]/20"
-                  />
-                </div>
+            <div className="space-y-3 rounded-lg border border-slate-200 bg-slate-50 p-5">
+              <div className="flex flex-wrap items-center justify-between gap-3">
                 <div>
-                  <label
-                    htmlFor="fb-post-limit"
-                    className="mb-1.5 block text-sm font-medium text-slate-700"
-                  >
-                    Posts to Scan
-                  </label>
-                  <input
-                    id="fb-post-limit"
-                    type="number"
-                    min={1}
-                    max={30}
-                    value={graphLimit}
-                    onChange={(e) => setGraphLimit(Number(e.target.value) || 15)}
-                    className="font-mono-tabular w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 focus:border-[#0F766E] focus:outline-none focus:ring-2 focus:ring-[#0F766E]/20"
-                  />
+                  <h3 className="text-sm font-semibold text-slate-900">
+                    Server-Side Automated Group Sync
+                  </h3>
+                  <p className="mt-1 text-xs leading-relaxed text-slate-600">
+                    Uses your server-configured <span className="font-mono-tabular">FB_SESSION_COOKIE</span> (100% free),{' '}
+                    <span className="font-mono-tabular">APIFY_API_TOKEN</span>, or{' '}
+                    <span className="font-mono-tabular">FB_GRAPH_ACCESS_TOKEN</span> from Settings &gt; Secrets to automatically fetch and extract leads for{' '}
+                    <span className="font-mono-tabular font-medium text-slate-800">
+                      {activeGroup?.fbGroupId || '—'}
+                    </span>
+                    .
+                  </p>
                 </div>
+                {onOpenAutomation && (
+                  <button
+                    type="button"
+                    onClick={onOpenAutomation}
+                    className="rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-100 whitespace-nowrap shrink-0"
+                  >
+                    Open Automation & Userscript
+                  </button>
+                )}
               </div>
-              <p className="text-xs leading-relaxed text-slate-600">
-                Queries Meta Graph API v21.0 directly from the server for group{' '}
-                <span className="font-mono-tabular font-medium text-slate-800">
-                  {activeGroup?.fbGroupId || '—'}
-                </span>
-                . Your access token is used only for this sync request and is never saved to disk.
-              </p>
             </div>
           )}
 
