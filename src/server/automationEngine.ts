@@ -7,7 +7,11 @@ import type {
   LeadRecord,
   SourceMethod,
 } from '../types/lead.ts';
-import { extractCommentsFromFacebookHtml } from './facebookHtmlParser.ts';
+import {
+  extractAdLibrarySearchJson,
+  extractFacebookFeedData,
+  extractFacebookPageMetadata,
+} from './facebookHtmlParser.ts';
 import { extractLeadsFromInput } from './geminiExtractor.ts';
 import { sanitizeHttpUrl } from './shoroukKnowledge.ts';
 import {
@@ -73,6 +77,30 @@ export function getAutomationStatus(): AutomationStatus {
   };
 }
 
+function getCairoDateKey(date: Date): string {
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Africa/Cairo',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(date);
+}
+
+function filterItemsForTodayIfEnabled(
+  items: CommentInputItem[],
+  todayOnly?: boolean
+): CommentInputItem[] {
+  if (!todayOnly) return items;
+  const todayKey = getCairoDateKey(new Date());
+  return items.filter((item) => {
+    if (item.postContext === 'Facebook Ad Library (Active Ad)') return true;
+    if (!item.createdAtIso) return true;
+    const parsed = new Date(item.createdAtIso);
+    if (Number.isNaN(parsed.getTime())) return true;
+    return getCairoDateKey(parsed) === todayKey;
+  });
+}
+
 export async function processIncomingCommentsBatch(params: {
   group: FacebookGroup;
   comments: CommentInputItem[];
@@ -83,14 +111,33 @@ export async function processIncomingCommentsBatch(params: {
   unseenCount: number;
   skippedExisting: number;
 }> {
-  const unseen = await filterUnseenComments(params.group.id, params.comments);
-  const skippedExisting = Math.max(0, params.comments.length - unseen.length);
+  const datedComments = filterItemsForTodayIfEnabled(
+    params.comments,
+    params.group.todayOnly
+  );
+  if (datedComments.length === 0) {
+    await recordGroupSyncStatus(
+      params.group.id,
+      'success',
+      'Checked page/group — no posts or ads matched today.',
+      true
+    );
+    return {
+      addedLeads: [],
+      batch: null,
+      unseenCount: 0,
+      skippedExisting: 0,
+    };
+  }
+
+  const unseen = await filterUnseenComments(params.group.id, datedComments);
+  const skippedExisting = Math.max(0, datedComments.length - unseen.length);
 
   if (unseen.length === 0) {
     await recordGroupSyncStatus(
       params.group.id,
       'success',
-      `Checked ${params.comments.length} comments — all already processed.`,
+      `Checked ${datedComments.length} items — all already processed.`,
       true
     );
     return {
@@ -253,16 +300,22 @@ async function fetchViaFacebookGraph(
   return collected;
 }
 
-async function fetchViaFacebookSessionCookie(
-  group: FacebookGroup,
-  cookieHeader: string
-): Promise<CommentInputItem[]> {
-  if (!/^[a-zA-Z0-9._-]+$/.test(group.fbGroupId)) {
-    throw new Error('Invalid Facebook group ID.');
+async function fetchFacebookHtmlWithCookie(
+  rawUrl: string,
+  cookieHeader: string,
+  allowRedirectFailSilently = false
+): Promise<string | null> {
+  const parsed = new URL(rawUrl);
+  const host = parsed.hostname.toLowerCase();
+  if (
+    parsed.protocol !== 'https:' ||
+    (host !== 'www.facebook.com' && host !== 'web.facebook.com')
+  ) {
+    throw new Error('Blocked non-Facebook URL in automated session fetch.');
   }
+  parsed.hostname = 'www.facebook.com';
 
-  const targetUrl = `https://www.facebook.com/groups/${encodeURIComponent(group.fbGroupId)}/?sorting_setting=CHRONOLOGICAL`;
-  const res = await fetch(targetUrl, {
+  const res = await fetch(parsed.toString(), {
     method: 'GET',
     redirect: 'manual',
     headers: {
@@ -285,10 +338,12 @@ async function fetchViaFacebookSessionCookie(
         'Facebook redirected to login/checkpoint. Refresh FB_SESSION_COOKIE in Settings > Secrets or use the Free Browser Auto-Watcher.'
       );
     }
+    if (allowRedirectFailSilently) return null;
     throw new Error(`Facebook redirected the session request (HTTP ${res.status}).`);
   }
 
   if (!res.ok) {
+    if (allowRedirectFailSilently) return null;
     throw new Error(`Facebook returned HTTP ${res.status} for group page.`);
   }
 
@@ -303,7 +358,182 @@ async function fetchViaFacebookSessionCookie(
     );
   }
 
-  return extractCommentsFromFacebookHtml(html, group);
+  return html;
+}
+
+async function fetchAdLibraryViaCookie(
+  pageId: string,
+  group: FacebookGroup,
+  cookieHeader: string
+): Promise<CommentInputItem[]> {
+  if (!/^\d{5,30}$/.test(pageId)) return [];
+  const adLibUrl = `https://www.facebook.com/ads/library/?active_status=active&ad_type=all&country=EG&view_all_page_id=${encodeURIComponent(pageId)}`;
+  try {
+    const html = await fetchFacebookHtmlWithCookie(adLibUrl, cookieHeader, true);
+    if (!html) return [];
+
+    const parsed = extractFacebookFeedData(html, group);
+    const ads = parsed.items.filter(
+      (i) => i.postContext === 'Facebook Ad Library (Active Ad)'
+    );
+    if (ads.length > 0) return ads;
+
+    const { lsdToken } = extractFacebookPageMetadata(html);
+    if (!lsdToken) return [];
+
+    const searchUrl = `https://www.facebook.com/ads/library/async/search_ads/?active_status=active&ad_type=all&country=EG&view_all_page_id=${encodeURIComponent(pageId)}&search_type=page`;
+    const body = new URLSearchParams({
+      lsd: lsdToken,
+      __a: '1',
+    });
+
+    const res = await fetch(searchUrl, {
+      method: 'POST',
+      redirect: 'manual',
+      headers: {
+        Cookie: cookieHeader,
+        'User-Agent':
+          'Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0',
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Origin: 'https://www.facebook.com',
+        Referer: adLibUrl,
+      },
+      body: body.toString(),
+    });
+    if (!res.ok) return [];
+    const payloadText = await res.text();
+    return extractAdLibrarySearchJson(payloadText, group);
+  } catch {
+    return [];
+  }
+}
+
+async function fetchViaFacebookSessionCookie(
+  group: FacebookGroup,
+  cookieHeader: string
+): Promise<CommentInputItem[]> {
+  if (
+    group.fbGroupId.toLowerCase() === 'profile.php' ||
+    group.url.toLowerCase().endsWith('/groups/profile.php')
+  ) {
+    throw new Error(
+      'This Facebook URL is invalid (groups/profile.php). Delete this group and re-add the real Facebook Group URL (facebook.com/groups/...) or Page URL including ?id=...'
+    );
+  }
+
+  if (!/^[a-zA-Z0-9._-]+$/.test(group.fbGroupId)) {
+    throw new Error('Invalid Facebook group ID.');
+  }
+
+  const allItems: CommentInputItem[] = [];
+  const seenKeys = new Set<string>();
+  const discoveredPostUrls = new Set<string>();
+  let sawRelayPayloads = false;
+  let detectedPageId: string | null = /^\d{5,30}$/.test(group.fbGroupId)
+    ? group.fbGroupId
+    : null;
+
+  const addItems = (items: CommentInputItem[]) => {
+    for (const item of items) {
+      const key = `${(item.authorName || '').toLowerCase()}::${item.text.slice(0, 120).toLowerCase()}`;
+      if (seenKeys.has(key)) continue;
+      seenKeys.add(key);
+      allItems.push(item);
+    }
+  };
+
+  const isGroupUrl = group.url.toLowerCase().includes('/groups/');
+  const feedUrls = isGroupUrl
+    ? [
+        `https://www.facebook.com/groups/${encodeURIComponent(group.fbGroupId)}/?sorting_setting=CHRONOLOGICAL`,
+        `https://www.facebook.com/groups/${encodeURIComponent(group.fbGroupId)}/buy_sell_discussion/?sorting_setting=CHRONOLOGICAL`,
+      ]
+    : Array.from(
+        new Set(
+          [
+            sanitizeHttpUrl(group.url),
+            group.url.includes('profile.php?id=')
+              ? `https://www.facebook.com/profile.php?id=${encodeURIComponent(group.fbGroupId)}&sk=posts`
+              : `https://www.facebook.com/${encodeURIComponent(group.fbGroupId)}/posts`,
+          ].filter(Boolean)
+        )
+      );
+
+  for (let i = 0; i < feedUrls.length; i++) {
+    const html = await fetchFacebookHtmlWithCookie(
+      feedUrls[i],
+      cookieHeader,
+      i > 0
+    );
+    if (!html) continue;
+    if (
+      html.includes('"Story"') ||
+      html.includes('"Comment"') ||
+      html.includes('"preferred_body"') ||
+      html.includes('"comment_rendering_instance"')
+    ) {
+      sawRelayPayloads = true;
+    }
+    if (!isGroupUrl && !detectedPageId) {
+      const meta = extractFacebookPageMetadata(html);
+      if (meta.numericPageId) detectedPageId = meta.numericPageId;
+    }
+    const parsed = extractFacebookFeedData(html, group);
+    addItems(parsed.items);
+    for (const postUrl of parsed.postUrls) {
+      discoveredPostUrls.add(postUrl);
+    }
+    if (discoveredPostUrls.size >= 15 && allItems.length >= 30) break;
+  }
+
+  // For Facebook Pages, also fetch active running ads from Facebook Ad Library
+  if (!isGroupUrl && detectedPageId) {
+    const adLibItems = await fetchAdLibraryViaCookie(
+      detectedPageId,
+      group,
+      cookieHeader
+    );
+    if (adLibItems.length > 0) {
+      sawRelayPayloads = true;
+      addItems(adLibItems);
+    }
+  }
+
+  // Deep-fetch discovered posts so comments collapsed inside posts are captured automatically
+  const postQueue = Array.from(discoveredPostUrls).slice(0, 25);
+  for (const postUrl of postQueue) {
+    try {
+      await new Promise((r) => setTimeout(r, 150));
+      const postHtml = await fetchFacebookHtmlWithCookie(
+        postUrl,
+        cookieHeader,
+        true
+      );
+      if (!postHtml) continue;
+      if (
+        postHtml.includes('"Story"') ||
+        postHtml.includes('"Comment"') ||
+        postHtml.includes('"preferred_body"')
+      ) {
+        sawRelayPayloads = true;
+      }
+      const postParsed = extractFacebookFeedData(postHtml, group);
+      addItems(postParsed.items);
+      if (allItems.length >= 80) break;
+    } catch (err) {
+      if (err instanceof Error && err.message.includes('FB_SESSION_COOKIE')) {
+        throw err;
+      }
+    }
+  }
+
+  if (allItems.length === 0 && !sawRelayPayloads) {
+    throw new Error(
+      'Fetched page, but Facebook did not include posts/comments in server HTML — verify the group/page URL or use Violentmonkey in Firefox.'
+    );
+  }
+
+  return filterItemsForTodayIfEnabled(allItems, group.todayOnly).slice(0, 80);
 }
 
 export async function syncGroupAutomatically(groupId: string): Promise<{
@@ -363,8 +593,9 @@ export async function syncGroupAutomatically(groupId: string): Promise<{
     }
 
     if (collected.length === 0) {
-      const msg =
-        'Fetched group page successfully, but no visible comments were found on recent posts.';
+      const msg = group.todayOnly
+        ? "Fetched page successfully, but no posts, ads, or comments matched today's date."
+        : 'Fetched group page successfully, but no visible comments were found on recent posts.';
       await recordGroupSyncStatus(group.id, 'success', msg, true);
       return {
         status: 'success',
@@ -382,8 +613,8 @@ export async function syncGroupAutomatically(groupId: string): Promise<{
 
     const msg =
       result.unseenCount === 0
-        ? `Scanned ${collected.length} comments — no new comments since last run.`
-        : `Automatically extracted ${result.addedLeads.length} new leads from ${result.unseenCount} new comments.`;
+        ? `Scanned ${collected.length} items — no new items since last run.`
+        : `Automatically extracted ${result.addedLeads.length} new records from ${result.unseenCount} new items.`;
 
     return {
       status: 'success',

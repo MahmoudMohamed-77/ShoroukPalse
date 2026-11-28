@@ -48,6 +48,7 @@ export interface FacebookGroup {
   totalCommentsScanned: number;
   autoSyncEnabled: boolean;
   syncIntervalMinutes: number;
+  todayOnly?: boolean;
   lastAutoSyncStatus: AutoSyncStatus;
   lastAutoSyncMessage: string;
 }
@@ -86,6 +87,7 @@ export interface LeadRecord {
   aiSummary: string;
   suggestedReply: string;
   isBrokerOrSpam: boolean;
+  recordKind?: 'comment' | 'page_ad';
   status: LeadStatus;
   brokerNotes: string;
   sourceMethod: SourceMethod;
@@ -115,6 +117,8 @@ export interface CommentInputItem {
   authorProfileUrl?: string;
   text: string;
   timestamp?: string;
+  createdAtIso?: string;
+  recordKind?: 'comment' | 'page_ad';
   postContext?: string;
   postUrl?: string;
   commentUrl?: string;

@@ -23,6 +23,7 @@ import { MarketInsights } from './components/MarketInsights';
 import {
   buildMessengerTemplate,
   buildPreparedMessengerUrl,
+  resolveFacebookLinks,
 } from './lib/messenger';
 import type {
   AutomationStatus,
@@ -34,7 +35,7 @@ import type {
 } from './types/lead';
 
 type ActiveSection = 'pipeline' | 'automation' | 'extract' | 'groups' | 'insights';
-type SegmentFilter = 'qualified' | 'hot' | 'phones' | 'new' | 'brokers';
+type SegmentFilter = 'qualified' | 'page_ads' | 'hot' | 'phones' | 'new' | 'brokers';
 
 const SECTION_LABELS: Record<ActiveSection, string> = {
   pipeline: 'Lead Pipeline',
@@ -64,6 +65,7 @@ export default function App() {
   const [searchQuery, setSearchQuery] = useState('');
   const [groupFilter, setGroupFilter] = useState<string>('all');
   const [segmentFilter, setSegmentFilter] = useState<SegmentFilter>('qualified');
+  const [todayOnlyFilter, setTodayOnlyFilter] = useState(false);
 
   const fetchWorkspace = useCallback(async () => {
     setLoading(true);
@@ -111,8 +113,18 @@ export default function App() {
     }
   }, [loading, leads]);
 
+  const groupUrlById = useMemo(
+    () => new Map(groups.map((g) => [g.id, g.url])),
+    [groups]
+  );
+
   const qualifiedLeads = useMemo(
-    () => leads.filter((l) => !l.isBrokerOrSpam),
+    () => leads.filter((l) => !l.isBrokerOrSpam && l.recordKind !== 'page_ad'),
+    [leads]
+  );
+
+  const pageAdsLeads = useMemo(
+    () => leads.filter((l) => l.recordKind === 'page_ad'),
     [leads]
   );
 
@@ -126,33 +138,83 @@ export default function App() {
     [qualifiedLeads]
   );
 
+  const uncontactedLeadsCount = useMemo(
+    () => qualifiedLeads.filter((l) => l.status === 'New').length,
+    [qualifiedLeads]
+  );
+
+  const brokersCount = useMemo(
+    () => leads.filter((l) => l.isBrokerOrSpam && l.recordKind !== 'page_ad').length,
+    [leads]
+  );
+
   const filteredLeads = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
+    const todayCairoKey = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Africa/Cairo',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(new Date());
+
     return leads.filter((lead) => {
       if (groupFilter !== 'all' && lead.groupId !== groupFilter) {
         return false;
       }
 
-      if (segmentFilter === 'qualified' && lead.isBrokerOrSpam) return false;
+      if (todayOnlyFilter) {
+        const extractedDate = new Date(lead.extractedAt);
+        const extractedKey = Number.isNaN(extractedDate.getTime())
+          ? ''
+          : new Intl.DateTimeFormat('en-CA', {
+              timeZone: 'Africa/Cairo',
+              year: 'numeric',
+              month: '2-digit',
+              day: '2-digit',
+            }).format(extractedDate);
+        const tsLower = (lead.commentTimestamp || '').toLowerCase();
+        const isToday =
+          extractedKey === todayCairoKey || tsLower.includes('today');
+        if (!isToday) return false;
+      }
+
+      if (
+        segmentFilter === 'qualified' &&
+        (lead.isBrokerOrSpam || lead.recordKind === 'page_ad')
+      ) {
+        return false;
+      }
+      if (segmentFilter === 'page_ads' && lead.recordKind !== 'page_ad') {
+        return false;
+      }
       if (
         segmentFilter === 'hot' &&
-        (lead.isBrokerOrSpam || lead.temperature !== 'Hot')
+        (lead.isBrokerOrSpam ||
+          lead.recordKind === 'page_ad' ||
+          lead.temperature !== 'Hot')
       ) {
         return false;
       }
       if (
         segmentFilter === 'phones' &&
-        (lead.isBrokerOrSpam || lead.phoneNumbers.length === 0)
+        (lead.isBrokerOrSpam ||
+          lead.recordKind === 'page_ad' ||
+          lead.phoneNumbers.length === 0)
       ) {
         return false;
       }
       if (
         segmentFilter === 'new' &&
-        (lead.isBrokerOrSpam || lead.status !== 'New')
+        (lead.isBrokerOrSpam ||
+          lead.recordKind === 'page_ad' ||
+          lead.status !== 'New')
       ) {
         return false;
       }
-      if (segmentFilter === 'brokers' && !lead.isBrokerOrSpam) {
+      if (
+        segmentFilter === 'brokers' &&
+        (!lead.isBrokerOrSpam || lead.recordKind === 'page_ad')
+      ) {
         return false;
       }
 
@@ -171,7 +233,7 @@ export default function App() {
         .toLowerCase();
       return haystack.includes(q);
     });
-  }, [leads, groupFilter, segmentFilter, searchQuery]);
+  }, [leads, groupFilter, segmentFilter, searchQuery, todayOnlyFilter]);
 
   const selectedLead = useMemo(
     () => leads.find((l) => l.id === selectedLeadId) ?? null,
@@ -536,11 +598,12 @@ export default function App() {
                 <div className="flex flex-wrap items-center gap-1 rounded-lg bg-slate-100 p-1">
                   {(
                     [
-                      ['qualified', 'All Qualified'],
-                      ['hot', 'Hot Leads'],
-                      ['phones', 'With Phone'],
-                      ['new', 'Uncontacted'],
-                      ['brokers', 'Brokers Filtered'],
+                      ['qualified', `All Qualified (${qualifiedLeads.length})`],
+                      ['page_ads', `Page Ads (${pageAdsLeads.length})`],
+                      ['hot', `Hot Leads (${hotLeadsCount})`],
+                      ['phones', `With Phone (${phoneLeadsCount})`],
+                      ['new', `Uncontacted (${uncontactedLeadsCount})`],
+                      ['brokers', `Brokers Filtered (${brokersCount})`],
                     ] as Array<[SegmentFilter, string]>
                   ).map(([key, label]) => (
                     <button
@@ -559,7 +622,19 @@ export default function App() {
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2.5">
-                  <div className="relative flex-1 sm:w-64 sm:flex-initial">
+                  <button
+                    type="button"
+                    onClick={() => setTodayOnlyFilter((prev) => !prev)}
+                    className={`rounded-lg border px-3 py-2 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                      todayOnlyFilter
+                        ? 'border-[#0F766E] bg-[#0F766E]/10 text-[#0F766E]'
+                        : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
+                    }`}
+                  >
+                    {todayOnlyFilter ? 'Today Only: On' : 'Today Only'}
+                  </button>
+
+                  <div className="relative flex-1 sm:w-60 sm:flex-initial">
                     <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
                     <input
                       type="search"
@@ -667,21 +742,45 @@ export default function App() {
                                 {lead.commentTimestamp}
                               </span>
                               {(() => {
-                                const adHref = lead.postUrl || lead.commentUrl;
-                                if (!adHref || !/^https?:\/\//i.test(adHref)) return null;
+                                const fbLinks = resolveFacebookLinks(
+                                  lead,
+                                  groupUrlById.get(lead.groupId)
+                                );
+                                if (!fbLinks.adOrPostUrl && !fbLinks.commentDirectUrl) {
+                                  return null;
+                                }
                                 return (
                                   <>
-                                    <span aria-hidden="true">·</span>
-                                    <a
-                                      href={adHref}
-                                      target="_blank"
-                                      rel="noopener noreferrer"
-                                      onClick={(e) => e.stopPropagation()}
-                                      className="inline-flex items-center gap-0.5 font-medium text-[#0F766E] hover:underline"
-                                    >
-                                      View Ad
-                                      <ExternalLink className="h-2.5 w-2.5" />
-                                    </a>
+                                    {fbLinks.adOrPostUrl && (
+                                      <>
+                                        <span aria-hidden="true">·</span>
+                                        <a
+                                          href={fbLinks.adOrPostUrl}
+                                          target="_blank"
+                                          rel="noopener noreferrer"
+                                          onClick={(e) => e.stopPropagation()}
+                                          className="inline-flex items-center gap-0.5 font-medium text-[#0F766E] hover:underline"
+                                        >
+                                          Facebook Ad
+                                          <ExternalLink className="h-2.5 w-2.5" />
+                                        </a>
+                                      </>
+                                    )}
+                                    {fbLinks.commentDirectUrl && (
+                                      <>
+                                        <span aria-hidden="true">·</span>
+                                        <a
+                                          href={fbLinks.commentDirectUrl}
+                                          target="_blank"
+                                          rel="noopener noreferrer"
+                                          onClick={(e) => e.stopPropagation()}
+                                          className="inline-flex items-center gap-0.5 font-medium text-slate-600 hover:text-[#0F766E] hover:underline"
+                                        >
+                                          Comment Ad
+                                          <ExternalLink className="h-2.5 w-2.5" />
+                                        </a>
+                                      </>
+                                    )}
                                   </>
                                 );
                               })()}
@@ -745,15 +844,14 @@ export default function App() {
                                 lead.authorProfileUrl,
                                 preparedMsg
                               );
+                              const fbLinks = resolveFacebookLinks(
+                                lead,
+                                groupUrlById.get(lead.groupId)
+                              );
                               const dmHref =
                                 messengerHref ||
-                                (lead.commentUrl &&
-                                /^https?:\/\//i.test(lead.commentUrl)
-                                  ? lead.commentUrl
-                                  : lead.postUrl &&
-                                      /^https?:\/\//i.test(lead.postUrl)
-                                    ? lead.postUrl
-                                    : null);
+                                fbLinks.commentDirectUrl ||
+                                fbLinks.adOrPostUrl;
                               if (!dmHref) {
                                 return (
                                   <span className="text-xs text-slate-500">

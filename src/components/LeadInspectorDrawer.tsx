@@ -16,6 +16,8 @@ import {
   buildPreparedMessengerUrl,
   buildWhatsAppTemplate,
   buildWhatsAppUrl,
+  cleanFacebookPostOrCommentUrl,
+  resolveFacebookLinks,
 } from '../lib/messenger';
 import type { LeadRecord, LeadStatus } from '../types/lead';
 
@@ -43,21 +45,6 @@ const STATUS_OPTIONS: LeadStatus[] = [
   'Closed',
   'Ignored',
 ];
-
-
-function getSafeHttpUrl(raw?: string): string | null {
-  const trimmed = (raw ?? '').trim();
-  if (!trimmed) return null;
-  try {
-    const parsed = new URL(trimmed);
-    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
-      return parsed.toString();
-    }
-    return null;
-  } catch {
-    return null;
-  }
-}
 
 export const LeadInspectorDrawer: React.FC<LeadInspectorDrawerProps> = ({
   lead,
@@ -129,14 +116,14 @@ export const LeadInspectorDrawer: React.FC<LeadInspectorDrawerProps> = ({
     }
   };
 
-  const safePostUrl = getSafeHttpUrl(lead.postUrl);
-  const safeCommentUrl = getSafeHttpUrl(lead.commentUrl);
-  const safeGroupUrl = getSafeHttpUrl(groupUrl);
-  const verificationUrl = safePostUrl || safeCommentUrl || safeGroupUrl;
-  const verificationLabel = safePostUrl
-    ? 'Verify Original Ad / Post'
-    : safeCommentUrl
-      ? 'Verify Comment on Facebook'
+  const fbLinks = resolveFacebookLinks(lead, groupUrl);
+  const safePostUrl = cleanFacebookPostOrCommentUrl(lead.postUrl);
+  const safeCommentUrl = fbLinks.commentDirectUrl;
+  const verificationUrl = fbLinks.adOrPostUrl;
+  const verificationLabel = fbLinks.hasExactPost
+    ? 'Open Facebook Ad / Post'
+    : fbLinks.hasExactComment
+      ? 'Open Comment on Post'
       : 'Open Facebook Group';
 
   const primaryPhone = lead.phoneNumbers[0] || '';
@@ -364,28 +351,28 @@ export const LeadInspectorDrawer: React.FC<LeadInspectorDrawerProps> = ({
                 Post context: {lead.postContext}
               </p>
             )}
-            {(safePostUrl || (safeCommentUrl && safeCommentUrl !== safePostUrl)) && (
-              <div className="mt-2 flex flex-wrap items-center gap-3 text-xs">
-                {safePostUrl && (
+            {(verificationUrl || safeCommentUrl) && (
+              <div className="mt-2.5 flex flex-wrap items-center gap-3 text-xs">
+                {verificationUrl && (
                   <a
-                    href={safePostUrl}
+                    href={verificationUrl}
                     target="_blank"
                     rel="noopener noreferrer"
-                    className="inline-flex items-center gap-1 text-slate-600 hover:text-[#0F766E] hover:underline"
+                    className="inline-flex items-center gap-1.5 rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1.5 font-medium text-slate-800 transition-colors hover:border-[#0F766E] hover:text-[#0F766E]"
                   >
-                    <ExternalLink className="h-3 w-3" />
-                    <span className="max-w-[360px] truncate">{safePostUrl}</span>
+                    <ExternalLink className="h-3 w-3 text-[#0F766E]" />
+                    {safePostUrl ? 'Facebook Ad / Post' : 'Facebook Group / Post'}
                   </a>
                 )}
-                {safeCommentUrl && safeCommentUrl !== safePostUrl && (
+                {safeCommentUrl && (
                   <a
                     href={safeCommentUrl}
                     target="_blank"
                     rel="noopener noreferrer"
-                    className="inline-flex items-center gap-1 font-medium text-[#0F766E] hover:underline"
+                    className="inline-flex items-center gap-1.5 rounded-md border border-[#0F766E]/30 bg-[#0F766E]/5 px-2.5 py-1.5 font-medium text-[#0F766E] transition-colors hover:bg-[#0F766E]/10"
                   >
                     <ExternalLink className="h-3 w-3" />
-                    Direct Comment Link
+                    Comment on Ad
                   </a>
                 )}
               </div>

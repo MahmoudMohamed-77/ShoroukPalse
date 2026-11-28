@@ -18,6 +18,8 @@ import {
   buildPreparedMessengerUrl,
   buildWhatsAppTemplate,
   buildWhatsAppUrl,
+  cleanFacebookPostOrCommentUrl,
+  resolveFacebookLinks,
 } from './src/lib/messenger.ts';
 import {
   extractEgyptianPhones,
@@ -161,6 +163,7 @@ async function createApp() {
         totalCommentsScanned: 0,
         autoSyncEnabled: true,
         syncIntervalMinutes: 30,
+        todayOnly: false,
         lastAutoSyncStatus: 'idle',
         lastAutoSyncMessage: '',
       };
@@ -255,22 +258,32 @@ async function createApp() {
                     postContext:
                       String(obj.postContext ?? obj.post ?? '').trim() || undefined,
                     postUrl:
-                      String(
-                        obj.postUrl ??
-                          obj.post_url ??
-                          obj.adUrl ??
-                          obj.ad_url ??
-                          obj.permalink_url ??
-                          ''
-                      ).trim() || undefined,
+                      cleanFacebookPostOrCommentUrl(
+                        String(
+                          obj.postUrl ??
+                            obj.post_url ??
+                            obj.adUrl ??
+                            obj.ad_url ??
+                            obj.permalink_url ??
+                            ''
+                        )
+                      ) || undefined,
                     commentUrl:
-                      String(
-                        obj.commentUrl ?? obj.comment_url ?? obj.permalink_url ?? ''
-                      ).trim() || undefined,
+                      cleanFacebookPostOrCommentUrl(
+                        String(
+                          obj.commentUrl ?? obj.comment_url ?? obj.permalink_url ?? ''
+                        )
+                      ) || undefined,
                     authorProfileUrl:
                       String(
                         obj.authorProfileUrl ?? obj.profileUrl ?? obj.url ?? ''
                       ).trim() || undefined,
+                    recordKind:
+                      obj.recordKind === 'page_ad' ? 'page_ad' : undefined,
+                    createdAtIso:
+                      typeof obj.createdAtIso === 'string'
+                        ? obj.createdAtIso
+                        : undefined,
                     text,
                   };
                 }
@@ -290,7 +303,10 @@ async function createApp() {
         groupId: group.id,
         groupName: group.name,
         postContext: typeof body.postContext === 'string' ? body.postContext : '',
-        postUrl: typeof body.postUrl === 'string' ? body.postUrl : '',
+        postUrl:
+          (typeof body.postUrl === 'string'
+            ? cleanFacebookPostOrCommentUrl(body.postUrl)
+            : null) || group.url,
         rawText: rawTextValue,
         comments: parsedComments,
         sourceMethod,
@@ -327,11 +343,16 @@ async function createApp() {
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Lead extraction failed.';
-      const status = msg.includes('GEMINI_API_KEY')
-        ? 503
-        : msg.includes('429') || msg.toLowerCase().includes('quota')
-          ? 429
-          : 400;
+      const lower = msg.toLowerCase();
+      const status =
+        msg.includes('GEMINI_API_KEY') ||
+        msg.includes('503') ||
+        lower.includes('unavailable') ||
+        lower.includes('high demand')
+          ? 503
+          : msg.includes('429') || lower.includes('quota')
+            ? 429
+            : 400;
       res.status(status).json({ error: msg });
     }
   });
@@ -342,10 +363,12 @@ async function createApp() {
       const body = req.body as {
         autoSyncEnabled?: boolean;
         syncIntervalMinutes?: number;
+        todayOnly?: boolean;
       };
       const updated = await updateGroupAutomation(groupId, {
         autoSyncEnabled: body.autoSyncEnabled,
         syncIntervalMinutes: body.syncIntervalMinutes,
+        todayOnly: body.todayOnly,
       });
       if (!updated) {
         res.status(404).json({ error: 'Facebook group not found.' });
@@ -386,7 +409,10 @@ async function createApp() {
         res.status(401).json({ error: 'Invalid webhook secret.' });
         return;
       }
-      const dueGroups = await getDueAutoSyncGroups();
+      const [dueGroups, store] = await Promise.all([
+        getDueAutoSyncGroups(),
+        readStore(),
+      ]);
       res.json({
         dueGroups: dueGroups.map((g) => ({
           id: g.id,
@@ -394,6 +420,14 @@ async function createApp() {
           name: g.name,
           url: g.url,
           syncIntervalMinutes: g.syncIntervalMinutes,
+          todayOnly: Boolean(g.todayOnly),
+        })),
+        watchlist: store.groups.map((g) => ({
+          id: g.id,
+          fbGroupId: g.fbGroupId,
+          name: g.name,
+          url: g.url,
+          todayOnly: Boolean(g.todayOnly),
         })),
       });
     } catch (err) {
@@ -425,6 +459,8 @@ async function createApp() {
           text?: string;
           message?: string;
           timestamp?: string;
+          createdAtIso?: string;
+          recordKind?: 'comment' | 'page_ad';
           postContext?: string;
           postUrl?: string;
           commentUrl?: string;
@@ -441,13 +477,20 @@ async function createApp() {
             authorProfileUrl: sanitizeHttpUrl(c.authorProfileUrl),
             text,
             timestamp: String(c.timestamp ?? 'Auto-Captured').trim(),
+            createdAtIso:
+              typeof c.createdAtIso === 'string' ? c.createdAtIso : undefined,
+            recordKind: c.recordKind === 'page_ad' ? 'page_ad' : 'comment',
             postContext: String(c.postContext ?? body.postContext ?? '').trim(),
-            postUrl: sanitizeHttpUrl(c.postUrl ?? body.postUrl),
-            commentUrl: sanitizeHttpUrl(c.commentUrl ?? c.postUrl ?? body.postUrl),
+            postUrl:
+              cleanFacebookPostOrCommentUrl(c.postUrl ?? body.postUrl) || '',
+            commentUrl:
+              cleanFacebookPostOrCommentUrl(
+                c.commentUrl ?? c.postUrl ?? body.postUrl
+              ) || '',
           };
         })
         .filter((item): item is CommentInputItem => item !== null)
-        .slice(0, 60);
+        .slice(0, 80);
 
       const store = await readStore();
       let group = store.groups.find((g) => g.id === body.groupId);
@@ -554,7 +597,7 @@ async function createApp() {
         phoneNumbers,
         postUrl:
           typeof body.postUrl === 'string'
-            ? sanitizeHttpUrl(body.postUrl)
+            ? cleanFacebookPostOrCommentUrl(body.postUrl) || ''
             : undefined,
         authorProfileUrl: resolvedProfileUrl,
       });
@@ -601,6 +644,7 @@ async function createApp() {
       });
 
       const appBaseUrl = resolveAppBaseUrl(req);
+      const groupUrlMap = new Map(store.groups.map((g) => [g.id, g.url]));
 
       const headers = [
         'Lead Name',
@@ -640,6 +684,7 @@ async function createApp() {
           const messengerLink =
             buildPreparedMessengerUrl(l.authorProfileUrl, messengerMsg) || '';
           const prepLink = `${appBaseUrl}/?prepareLead=${encodeURIComponent(l.id)}`;
+          const fbLinks = resolveFacebookLinks(l, groupUrlMap.get(l.groupId));
 
           return [
             l.authorName,
@@ -658,8 +703,8 @@ async function createApp() {
             prepLink,
             preparedMsg,
             l.contactChannel,
-            l.postUrl || '',
-            l.commentUrl || '',
+            fbLinks.adOrPostUrl || '',
+            fbLinks.commentDirectUrl || fbLinks.adOrPostUrl || '',
             l.aiSummary,
             l.rawComment,
             l.suggestedReply,
@@ -697,6 +742,8 @@ async function createApp() {
         return true;
       });
 
+      const groupUrlMap = new Map(store.groups.map((g) => [g.id, g.url]));
+
       const items = rows.map((l) => {
         const hasPhone = l.phoneNumbers.length > 0;
         const messengerMsg = buildMessengerTemplate(l);
@@ -709,8 +756,9 @@ async function createApp() {
           l.authorProfileUrl,
           messengerMsg
         );
+        const fbLinks = resolveFacebookLinks(l, groupUrlMap.get(l.groupId));
         const fallbackCommentUrl =
-          sanitizeHttpUrl(l.commentUrl) || sanitizeHttpUrl(l.postUrl);
+          fbLinks.commentDirectUrl || fbLinks.adOrPostUrl;
         const searchUrl = buildFacebookPeopleSearchUrl(l.authorName);
 
         return {
@@ -727,6 +775,8 @@ async function createApp() {
           preparedMsg,
           whatsappUrl,
           messengerUrl,
+          adOrPostUrl: fbLinks.adOrPostUrl,
+          commentDirectUrl: fbLinks.commentDirectUrl,
           fallbackCommentUrl,
           searchUrl,
         };
@@ -763,7 +813,8 @@ async function createApp() {
             <div class="actions">
               <button type="button" class="btn-primary" onclick="openPrepared(${idx}, ${escapeHtml(JSON.stringify(safeTarget))})">${escapeHtml(actionLabel)}</button>
               ${item.searchUrl && !item.messengerUrl && !item.whatsappUrl ? `<button type="button" class="btn-secondary" onclick="openPrepared(${idx}, ${escapeHtml(JSON.stringify(item.searchUrl))})">Find on Facebook</button>` : ''}
-              ${item.fallbackCommentUrl ? `<a class="btn-link" href="${escapeHtml(item.fallbackCommentUrl)}" target="_blank" rel="noopener noreferrer">View Post / Comment</a>` : ''}
+              ${item.adOrPostUrl ? `<a class="btn-link" href="${escapeHtml(item.adOrPostUrl)}" target="_blank" rel="noopener noreferrer">Open Facebook Ad / Post</a>` : ''}
+              ${item.commentDirectUrl ? `<a class="btn-link" href="${escapeHtml(item.commentDirectUrl)}" target="_blank" rel="noopener noreferrer">Open Comment</a>` : ''}
             </div>
           </article>`;
         })

@@ -234,3 +234,135 @@ export function buildWhatsAppUrl(
     ? `https://wa.me/${normalized}?text=${encodeURIComponent(msg)}`
     : `https://wa.me/${normalized}`;
 }
+
+const FB_NOISE_QUERY_PARAMS = new Set([
+  '__cft__',
+  '__cft__[0]',
+  '__tn__',
+  'ref',
+  'refid',
+  'fref',
+  'hc_ref',
+  'notif_t',
+  'paipv',
+  'eav',
+  'mibextid',
+  'rdid',
+  'share_url',
+  'sfnsn',
+  '__xts__',
+  '__xts__[0]',
+  'fbclid',
+  '__eep__',
+  'comment_tracking',
+]);
+
+export function cleanFacebookPostOrCommentUrl(raw?: string): string | null {
+  const trimmed = (raw ?? '').trim();
+  if (!trimmed) return null;
+
+  let parsed: URL;
+  try {
+    const withProtocol = /^https?:\/\//i.test(trimmed)
+      ? trimmed
+      : `https://${trimmed}`;
+    parsed = new URL(withProtocol);
+  } catch {
+    return null;
+  }
+
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return null;
+  }
+
+  const host = parsed.hostname.toLowerCase();
+  const isFb =
+    host === 'facebook.com' ||
+    host.endsWith('.facebook.com') ||
+    host === 'fb.com' ||
+    host === 'fb.watch';
+
+  if (!isFb) {
+    return parsed.toString();
+  }
+
+  for (const key of Array.from(parsed.searchParams.keys())) {
+    if (
+      FB_NOISE_QUERY_PARAMS.has(key.toLowerCase()) ||
+      key.toLowerCase().startsWith('__cft__') ||
+      key.toLowerCase().startsWith('__xts__')
+    ) {
+      parsed.searchParams.delete(key);
+    }
+  }
+
+  const pathLower = parsed.pathname.toLowerCase().replace(/\/+$/, '') || '/';
+  const hasCommentId =
+    parsed.searchParams.has('comment_id') ||
+    parsed.searchParams.has('reply_comment_id');
+
+  // Reject broken bare Facebook stubs missing required ID query parameters
+  if (
+    pathLower === '/permalink.php' &&
+    !parsed.searchParams.get('story_fbid') &&
+    !parsed.searchParams.get('id') &&
+    !hasCommentId
+  ) {
+    return null;
+  }
+  if (
+    pathLower === '/story.php' &&
+    !parsed.searchParams.get('story_fbid') &&
+    !hasCommentId
+  ) {
+    return null;
+  }
+  if (
+    pathLower === '/profile.php' &&
+    !parsed.searchParams.get('id') &&
+    !hasCommentId
+  ) {
+    return null;
+  }
+  if (
+    (pathLower === '/photo' || pathLower === '/photo.php') &&
+    !parsed.searchParams.get('fbid') &&
+    !hasCommentId
+  ) {
+    return null;
+  }
+  if (pathLower === '/l.php' || pathLower === '/login') {
+    return null;
+  }
+
+  return parsed.toString();
+}
+
+export function resolveFacebookLinks(
+  lead: { postUrl?: string; commentUrl?: string },
+  groupUrl?: string
+): {
+  adOrPostUrl: string | null;
+  commentDirectUrl: string | null;
+  hasExactPost: boolean;
+  hasExactComment: boolean;
+} {
+  const cleanPost = cleanFacebookPostOrCommentUrl(lead.postUrl);
+  const cleanComment = cleanFacebookPostOrCommentUrl(lead.commentUrl);
+  const cleanGroup = cleanFacebookPostOrCommentUrl(groupUrl);
+
+  const adOrPostUrl = cleanPost || cleanComment || cleanGroup;
+  const isDistinctOrTaggedComment = Boolean(
+    cleanComment &&
+      (cleanComment !== adOrPostUrl ||
+        /comment_id=|reply_comment_id=/i.test(cleanComment))
+  );
+
+  return {
+    adOrPostUrl,
+    commentDirectUrl: isDistinctOrTaggedComment ? cleanComment : null,
+    hasExactPost: Boolean(cleanPost),
+    hasExactComment: isDistinctOrTaggedComment,
+  };
+}
+

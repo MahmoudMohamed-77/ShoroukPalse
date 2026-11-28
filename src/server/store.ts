@@ -39,6 +39,7 @@ function normalizeGroup(group: FacebookGroup): FacebookGroup {
       group.syncIntervalMinutes >= 5
         ? group.syncIntervalMinutes
         : 30,
+    todayOnly: Boolean(group.todayOnly),
     lastAutoSyncStatus: group.lastAutoSyncStatus ?? 'idle',
     lastAutoSyncMessage: group.lastAutoSyncMessage ?? '',
   };
@@ -225,6 +226,7 @@ export async function updateGroupAutomation(
   patch: {
     autoSyncEnabled?: boolean;
     syncIntervalMinutes?: number;
+    todayOnly?: boolean;
   }
 ): Promise<FacebookGroup | null> {
   return mutateStore((store) => {
@@ -241,6 +243,10 @@ export async function updateGroupAutomation(
           typeof patch.syncIntervalMinutes === 'number'
             ? Math.min(Math.max(patch.syncIntervalMinutes, 5), 1440)
             : g.syncIntervalMinutes,
+        todayOnly:
+          typeof patch.todayOnly === 'boolean'
+            ? patch.todayOnly
+            : Boolean(g.todayOnly),
       };
       return updated;
     });

@@ -9,6 +9,7 @@ import type {
   PropertyType,
   SourceMethod,
 } from '../types/lead.ts';
+import { cleanFacebookPostOrCommentUrl } from '../lib/messenger.ts';
 import {
   extractEgyptianPhones,
   sanitizeHttpUrl,
@@ -33,6 +34,7 @@ function getGeminiClient(): GoogleGenAI {
 }
 
 interface RawExtractedLead {
+  inputIndex?: number;
   authorName?: string;
   rawComment?: string;
   commentTimestamp?: string;
@@ -107,6 +109,12 @@ const LEAD_SCHEMA = {
       items: {
         type: Type.OBJECT,
         properties: {
+          inputIndex: {
+            type: Type.INTEGER,
+            description:
+              'The 1-based index of the matching input item when structured JSON input is provided.',
+            nullable: true,
+          },
           authorName: {
             type: Type.STRING,
             description:
@@ -223,11 +231,13 @@ const LEAD_SCHEMA = {
 };
 
 const SYSTEM_INSTRUCTION = `You are a senior Egyptian real estate lead intelligence analyst specializing exclusively in El Shorouk City (مدينة الشروق), Cairo.
-Your job is to extract structured, actionable lead profiles from Facebook group posts and comments.
+Your job is to extract structured, actionable lead profiles from Facebook group/page posts, Page ads, and comments.
 
 Rules:
 1. Understand Egyptian Arabic, Modern Standard Arabic, Franco-Arabic (e.g., "3ayez sha2a", "bkam el qest", "momken tafasel"), and English fluently.
-2. Separate genuine real estate leads (Buyers, Renters, Investors, Sellers/Owners) from competing Brokers/Marketing agencies ("متاح لدينا", "شركة ... العقارية", "للمزيد اتصل ب..."). Mark competing agents as intent="Broker / Spam" and isBrokerOrSpam=true, EXCEPT if an owner is directly selling/renting their own unit (intent="Seller / Owner", isBrokerOrSpam=false).
+2. Separate genuine real estate client comments (Buyers, Renters, Investors, Sellers/Owners) from competing Brokers/Marketing comments ("متاح لدينا", "شركة ... العقارية", "للمزيد اتصل ب..."). Mark competing commenter agents as intent="Broker / Spam" and isBrokerOrSpam=true, EXCEPT:
+   - If an owner is directly selling/renting their own unit -> intent="Seller / Owner", isBrokerOrSpam=false.
+   - If the input item explicitly has recordKind="page_ad", it is an official Ad/Post from the monitored Facebook Page itself -> extract its compound, unit type, price/budget, area, payment plan, phone numbers, and set intent="Seller / Owner", isBrokerOrSpam=false so the ad stays visible in the Page Ads tracker.
 3. Detect subtle El Shorouk City locations accurately: Al-Burouj (البروج), Sodic East (سوديك ايست), El Patio Casa/Prime/5 (الباتيو), Granda/Granda Life (جراندا), Cleopatra Palace (كليوباترا بالاس), Maadi View (معادي فيو), Merida (ميريدا), Divina Gardens (ديفينا), Dar Misr (دار مصر), Sakan Misr (سكن مصر), Ganna (جنة), Iskan El Shabab (إسكان الشباب), West Shorouk (غرب الشروق), Districts 1-9 (الحي الأول حتى التاسع / الأحياء), El Nadi / Panorama Shorouk (منطقة النادي / بانوراما).
 4. Normalize budgets expressed in Egyptian slang ("5 مليون", "5M", "نص مليون مقدم", "تمويل عقاري", "15 الف ايجار") into clear budgetText and numeric EGP fields when stated.
 5. Ignore pure Facebook UI chrome words like "Like", "Reply", "See more", "Top fan", "أعجبني", "رد", "عرض المزيد" when parsing pasted threads—attach each comment cleanly to its author.
@@ -240,6 +250,22 @@ function isQuotaError(err: unknown): boolean {
     msg.includes('429') ||
     msg.includes('RESOURCE_EXHAUSTED') ||
     msg.toLowerCase().includes('quota')
+  );
+}
+
+function isTransientAvailabilityError(err: unknown): boolean {
+  const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+  return (
+    msg.includes('503') ||
+    msg.includes('unavailable') ||
+    msg.includes('high demand') ||
+    msg.includes('overloaded') ||
+    msg.includes('500') ||
+    msg.includes('502') ||
+    msg.includes('504') ||
+    msg.includes('econnreset') ||
+    msg.includes('etimedout') ||
+    msg.includes('fetch failed')
   );
 }
 
@@ -256,8 +282,9 @@ function isAuthOrBadRequestError(err: unknown): boolean {
 async function generateWithModel(model: string, promptText: string): Promise<string> {
   const ai = getGeminiClient();
   let lastError: unknown;
+  const backoffMs = [700, 1600];
 
-  for (let attempt = 0; attempt < 2; attempt++) {
+  for (let attempt = 0; attempt < 3; attempt++) {
     try {
       const response = await ai.models.generateContent({
         model,
@@ -277,9 +304,10 @@ async function generateWithModel(model: string, promptText: string): Promise<str
       if (isAuthOrBadRequestError(err) || isQuotaError(err)) {
         throw err;
       }
-      if (attempt < 1) {
-        await new Promise((r) => setTimeout(r, 700));
+      if (!isTransientAvailabilityError(err) || attempt >= backoffMs.length) {
+        throw err;
       }
+      await new Promise((r) => setTimeout(r, backoffMs[attempt]));
     }
   }
 
@@ -300,16 +328,22 @@ async function callGeminiWithRetry(promptText: string): Promise<string> {
       if (isAuthOrBadRequestError(err)) {
         throw err;
       }
-      if (!isQuotaError(err)) {
+      if (!isQuotaError(err) && !isTransientAvailabilityError(err)) {
         throw err;
       }
-      // On 429 / RESOURCE_EXHAUSTED, try the next free-tier Gemini model
+      // On 429 RESOURCE_EXHAUSTED or 503 UNAVAILABLE / high demand, fail over to next valid model
     }
   }
 
   if (isQuotaError(lastError)) {
     throw new Error(
       'Daily free-tier Gemini API quota exceeded (429). Please retry after quota resets or attach a billing-enabled Gemini API key in Settings > Secrets.'
+    );
+  }
+
+  if (isTransientAvailabilityError(lastError)) {
+    throw new Error(
+      'Gemini AI is temporarily busy due to high demand (503). Please wait a few seconds and try again.'
     );
   }
 
@@ -352,8 +386,9 @@ export async function extractLeadsFromInput(params: {
   const inputPayload =
     structuredComments.length > 0
       ? JSON.stringify(
-          structuredComments.slice(0, 60).map((c, idx) => ({
+          structuredComments.slice(0, 80).map((c, idx) => ({
             index: idx + 1,
+            recordKind: c.recordKind || 'comment',
             authorName: c.authorName || 'Facebook Member',
             timestamp: c.timestamp || 'Recent',
             postContext: c.postContext || params.postContext || '',
@@ -364,8 +399,8 @@ export async function extractLeadsFromInput(params: {
         )
       : rawText.slice(0, 28000);
 
-  const prompt = `Facebook Group: ${params.groupName}
-Post Context (if provided): ${params.postContext?.trim() || 'Mixed El Shorouk Real Estate group comments'}
+  const prompt = `Facebook Group / Page: ${params.groupName}
+Post Context (if provided): ${params.postContext?.trim() || 'Mixed El Shorouk Real Estate posts, ads, and comments'}
 
 Input Data to Parse & Analyze:
 ${inputPayload}`;
@@ -398,9 +433,33 @@ ${inputPayload}`;
         : [];
       const mergedPhones = Array.from(new Set([...regexPhones, ...aiPhones]));
 
-      const matchedInput = structuredComments[idx];
-      const intent = normalizeEnum(item.intent, VALID_INTENTS, 'Buyer');
-      const isBroker = Boolean(item.isBrokerOrSpam) || intent === 'Broker / Spam';
+      const byIndex =
+        typeof item.inputIndex === 'number' &&
+        Number.isInteger(item.inputIndex) &&
+        item.inputIndex >= 1 &&
+        item.inputIndex <= structuredComments.length
+          ? structuredComments[item.inputIndex - 1]
+          : undefined;
+      const byExactText = !byIndex
+        ? structuredComments.find(
+            (c) =>
+              c.text.trim().toLowerCase() === commentText.toLowerCase() ||
+              commentText.toLowerCase().includes(c.text.trim().slice(0, 60).toLowerCase())
+          )
+        : undefined;
+      const matchedInput = byIndex ?? byExactText ?? structuredComments[idx];
+
+      const recordKind: 'comment' | 'page_ad' =
+        matchedInput?.recordKind === 'page_ad' ? 'page_ad' : 'comment';
+      const intent = normalizeEnum(
+        item.intent,
+        VALID_INTENTS,
+        recordKind === 'page_ad' ? 'Seller / Owner' : 'Buyer'
+      );
+      const isBroker =
+        recordKind === 'page_ad'
+          ? false
+          : Boolean(item.isBrokerOrSpam) || intent === 'Broker / Spam';
 
       const temperature = normalizeEnum(
         item.temperature,
@@ -409,10 +468,9 @@ ${inputPayload}`;
       );
 
       const resolvedPostUrl =
-        sanitizeHttpUrl(matchedInput?.postUrl) || fallbackPostUrl;
+        cleanFacebookPostOrCommentUrl(matchedInput?.postUrl) || fallbackPostUrl;
       const resolvedCommentUrl =
-        sanitizeHttpUrl(matchedInput?.commentUrl) ||
-        sanitizeHttpUrl(matchedInput?.authorProfileUrl);
+        cleanFacebookPostOrCommentUrl(matchedInput?.commentUrl) || '';
 
       return {
         id: `lead_${crypto.randomUUID().slice(0, 10)}`,
@@ -468,6 +526,7 @@ ${inputPayload}`;
           'أهلاً بحضرتك، متاح لدينا خيارات مناسبة في مدينة الشروق. ممكن رقم الواتساب لإرسال التفاصيل والصور؟'
         ).trim(),
         isBrokerOrSpam: isBroker,
+        recordKind,
         status: isBroker ? 'Ignored' : 'New',
         brokerNotes: '',
         sourceMethod: params.sourceMethod,

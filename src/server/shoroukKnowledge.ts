@@ -69,8 +69,13 @@ export function parseFacebookGroupInput(rawInput: string): {
   // Handle pure numeric or slug ID
   if (!trimmed.includes('/') && !trimmed.includes(' ')) {
     const sanitized = trimmed.replace(/[^a-zA-Z0-9._-]/g, '');
-    if (!sanitized) {
-      throw new Error('Invalid Facebook group ID.');
+    if (
+      !sanitized ||
+      /^(profile\.php|permalink\.php|story\.php)$/i.test(sanitized)
+    ) {
+      throw new Error(
+        'Please paste the full Facebook Group URL (facebook.com/groups/...) or Page URL including ?id=...'
+      );
     }
     return {
       fbGroupId: sanitized,
@@ -100,25 +105,64 @@ export function parseFacebookGroupInput(rawInput: string): {
     throw new Error('URL must point to facebook.com/groups/...');
   }
 
-  const segments = parsedUrl.pathname.split('/').filter(Boolean);
-  const groupsIdx = segments.findIndex((seg) => seg.toLowerCase() === 'groups');
-  const candidate =
-    groupsIdx >= 0 && segments[groupsIdx + 1]
-      ? segments[groupsIdx + 1]
-      : segments[0];
-
-  if (!candidate) {
-    throw new Error('Could not find a Facebook group ID or slug in that URL.');
+  const pathLower = parsedUrl.pathname.toLowerCase().replace(/\/+$/, '') || '/';
+  if (pathLower === '/profile.php') {
+    const profileId = parsedUrl.searchParams.get('id')?.trim();
+    if (!profileId || !/^\d{5,30}$/.test(profileId)) {
+      throw new Error(
+        'Please paste the full Facebook Group URL (facebook.com/groups/...) or Page URL including ?id=...'
+      );
+    }
+    return {
+      fbGroupId: profileId,
+      cleanUrl: `https://www.facebook.com/profile.php?id=${profileId}`,
+    };
   }
 
-  const sanitizedId = candidate.replace(/[^a-zA-Z0-9._-]/g, '');
-  if (!sanitizedId) {
-    throw new Error('Invalid Facebook group slug.');
+  const segments = parsedUrl.pathname.split('/').filter(Boolean);
+  const groupsIdx = segments.findIndex((seg) => seg.toLowerCase() === 'groups');
+
+  if (groupsIdx >= 0 && segments[groupsIdx + 1]) {
+    const sanitizedId = segments[groupsIdx + 1].replace(/[^a-zA-Z0-9._-]/g, '');
+    if (!sanitizedId || sanitizedId.toLowerCase() === 'profile.php') {
+      throw new Error('Invalid Facebook group ID.');
+    }
+    return {
+      fbGroupId: sanitizedId,
+      cleanUrl: `https://www.facebook.com/groups/${sanitizedId}`,
+    };
+  }
+
+  const candidate = segments[0];
+  const reserved = new Set([
+    'groups',
+    'profile.php',
+    'permalink.php',
+    'story.php',
+    'photo',
+    'photo.php',
+    'stories',
+    'watch',
+    'reel',
+    'reels',
+    'login',
+    'search',
+  ]);
+
+  if (!candidate || reserved.has(candidate.toLowerCase())) {
+    throw new Error(
+      'Could not find a Facebook Group or Page ID in that URL. Paste a link like facebook.com/groups/375965277432567 or facebook.com/profile.php?id=...'
+    );
+  }
+
+  const sanitizedSlug = candidate.replace(/[^a-zA-Z0-9._-]/g, '');
+  if (!sanitizedSlug) {
+    throw new Error('Invalid Facebook group or page slug.');
   }
 
   return {
-    fbGroupId: sanitizedId,
-    cleanUrl: `https://www.facebook.com/groups/${sanitizedId}`,
+    fbGroupId: sanitizedSlug,
+    cleanUrl: `https://www.facebook.com/${sanitizedSlug}`,
   };
 }
 

@@ -30,8 +30,8 @@ function buildUserscript(ingestUrl: string, dueGroupsUrl: string): string {
   return `// ==UserScript==
 // @name         ShoroukPulse Auto-Collector (Free 24/7 Sync)
 // @namespace    shoroukpulse
-// @version      2.1.0
-// @description  Automatically syncs all scheduled Auto-Sync El Shorouk Facebook groups, live open tabs, and pre-fills Messenger links with prepared messages
+// @version      2.4.0
+// @description  Automatically syncs all scheduled Auto-Sync El Shorouk Facebook groups, crawls post comments, and pre-fills Messenger links
 // @match        https://www.facebook.com/*
 // @match        https://web.facebook.com/*
 // @match        https://www.messenger.com/*
@@ -80,14 +80,78 @@ function buildUserscript(ingestUrl: string, dueGroupsUrl: string): string {
     } catch (e) {}
   }
 
+  function cleanFbLink(raw) {
+    if (!raw) return '';
+    try {
+      const u = new URL(String(raw), location.origin);
+      if (u.protocol !== 'http:' && u.protocol !== 'https:') return '';
+      for (const k of Array.from(u.searchParams.keys())) {
+        if (/^(__cft__|__xts__|__tn__|__eep__|ref|refid|fref|hc_ref|notif_t|paipv|eav|mibextid|rdid|share_url|sfnsn|fbclid|comment_tracking)/i.test(k)) {
+          u.searchParams.delete(k);
+        }
+      }
+      const p = u.pathname.toLowerCase().replace(/\\/+$/, '') || '/';
+      const hasCid = u.searchParams.has('comment_id') || u.searchParams.has('reply_comment_id');
+      if (p === '/permalink.php' && !u.searchParams.get('story_fbid') && !u.searchParams.get('id') && !hasCid) return '';
+      if (p === '/story.php' && !u.searchParams.get('story_fbid') && !hasCid) return '';
+      if (p === '/profile.php' && !u.searchParams.get('id') && !hasCid) return '';
+      if ((p === '/photo' || p === '/photo.php') && !u.searchParams.get('fbid') && !hasCid) return '';
+      if (p === '/l.php' || p === '/login') return '';
+      return u.toString();
+    } catch (e) {
+      return '';
+    }
+  }
+
+  function findPostUrl(root) {
+    if (root && root.querySelectorAll) {
+      const anchors = root.querySelectorAll('a[href*="/posts/"], a[href*="/permalink/"], a[href*="/permalink.php"], a[href*="story_fbid"], a[href*="multi_permalinks"], a[href*="/videos/"], a[href*="/reel/"], a[href*="/commerce/listing/"], a[href*="/ads/"], a[href*="fbid="]');
+      for (const a of anchors) {
+        if (/comment_id=/i.test(a.href)) continue;
+        const cleaned = cleanFbLink(a.href);
+        if (cleaned) return cleaned;
+      }
+    }
+    return cleanFbLink(location.href) || getGroupUrl();
+  }
+
   function getGroupUrl() {
-    const m = location.href.match(/https?:\\/\\/[^/]+\\/groups\\/[^/?#]+/i);
-    return m ? m[0] : location.href.split('?')[0];
+    const gm = location.href.match(/https?:\\/\\/[^/]+\\/groups\\/[^/?#]+/i);
+    if (gm) return gm[0];
+    if (location.pathname.toLowerCase().includes('/ads/library')) {
+      try {
+        const sp = new URLSearchParams(location.search || '');
+        const pid = sp.get('view_all_page_id');
+        if (pid && /^\\d{5,30}$/.test(pid)) {
+          return 'https://www.facebook.com/profile.php?id=' + pid;
+        }
+      } catch (e) {}
+    }
+    if (location.pathname.toLowerCase().replace(/\\/+$/, '') === '/profile.php') {
+      try {
+        const sp = new URLSearchParams(location.search || '');
+        const pid = sp.get('id');
+        if (pid && /^\\d{5,30}$/.test(pid)) {
+          return 'https://www.facebook.com/profile.php?id=' + pid;
+        }
+      } catch (e) {}
+    }
+    return location.href.split('?')[0];
+  }
+
+  function toIsoFromFbTs(raw) {
+    if (typeof raw === 'number' && Number.isFinite(raw) && raw > 1000000000) {
+      const ms = raw > 10000000000 ? raw : raw * 1000;
+      return new Date(ms).toISOString();
+    }
+    return undefined;
   }
 
   function extractFromRelayHtml(html, fallbackGroupUrl) {
+    const isPageTarget = !String(fallbackGroupUrl || '').toLowerCase().includes('/groups/');
     const collected = [];
     const seen = new Set();
+    const postUrls = new Set();
     const scriptRegex = /<script[^>]*type=["']application\\/json["'][^>]*>([\\s\\S]*?)<\\/script>/gi;
     let m;
 
@@ -97,15 +161,53 @@ function buildUserscript(ingestUrl: string, dueGroupsUrl: string): string {
         for (const item of node) walk(item, ctx, depth + 1);
         return;
       }
+
+      if ((node.ad_archive_id || node.adArchiveID) && node.snapshot && typeof node.snapshot === 'object') {
+        const aid = String(node.ad_archive_id || node.adArchiveID).trim();
+        const snap = node.snapshot;
+        const bodyTxt = (snap.body && snap.body.text) ? String(snap.body.text).trim() : '';
+        const titleTxt = snap.title ? String(snap.title).trim() : '';
+        const cardTxt = Array.isArray(snap.cards) && snap.cards[0] && snap.cards[0].body ? String(snap.cards[0].body).trim() : '';
+        const adText = [bodyTxt, titleTxt, cardTxt].filter((s) => s && s.length >= 6).join('\\n').trim();
+        if (adText.length >= 10) {
+          const adUrl = 'https://www.facebook.com/ads/library/?id=' + encodeURIComponent(aid);
+          const pName = String(node.page_name || node.pageName || snap.page_name || 'Page Ad').trim();
+          const sKey = 'ad::' + aid + '::' + adText.slice(0, 80);
+          if (!seen.has(sKey) && !sentKeys.has(sKey)) {
+            seen.add(sKey);
+            sentKeys.add(sKey);
+            collected.push({
+              authorName: pName,
+              authorProfileUrl: fallbackGroupUrl,
+              text: adText,
+              recordKind: 'page_ad',
+              postContext: 'Facebook Ad Library (Active Ad)',
+              postUrl: adUrl,
+              commentUrl: adUrl,
+              createdAtIso: toIsoFromFbTs(node.start_date || node.creation_time),
+              timestamp: 'Active Ad Today',
+            });
+          }
+        }
+        return;
+      }
+
       let nextCtx = ctx;
-      const storyUrl =
-        (node.story && (node.story.wwwURL || node.story.url)) ||
-        node.wwwURL ||
-        node.permalink_url ||
-        (typeof node.url === 'string' && /\\/(posts|permalink)\\/|story_fbid/.test(node.url) ? node.url : '');
+      const isCommentNode = node.__typename === 'Comment';
+      const rawStoryUrl = !isCommentNode
+        ? ((node.story && (node.story.wwwURL || node.story.url)) ||
+            node.wwwURL ||
+            node.permalink_url ||
+            (typeof node.url === 'string' && /\\/(posts|permalink|videos|reel|commerce\\/listing)\\/|story_fbid|multi_permalinks|fbid=/.test(node.url) ? node.url : ''))
+        : '';
+      const storyUrl = rawStoryUrl && !/comment_id=/i.test(rawStoryUrl) ? cleanFbLink(rawStoryUrl) : '';
+      if (storyUrl && /\\/(posts|permalink|permalink\\.php|story\\.php|videos|reel|commerce\\/listing)\\/|story_fbid|multi_permalinks|fbid=/.test(storyUrl)) {
+        postUrls.add(storyUrl);
+      }
       const storyMsg =
         (node.story && node.story.message && node.story.message.text) ||
         (node.__typename === 'Story' && node.message && node.message.text) ||
+        (node.comet_sections && node.comet_sections.content && node.comet_sections.content.story && node.comet_sections.content.story.message && node.comet_sections.content.story.message.text) ||
         '';
       if (storyUrl || storyMsg) {
         nextCtx = {
@@ -114,15 +216,41 @@ function buildUserscript(ingestUrl: string, dueGroupsUrl: string): string {
         };
       }
 
-      const authorName = node.author && typeof node.author.name === 'string' ? node.author.name.trim() : '';
-      const authorProfileUrl =
+      if (node.__typename === 'Story' && storyMsg && storyMsg.trim().length >= 12) {
+        const actor = node.actors && node.actors[0];
+        const rawSAuthor = (actor && actor.name) || 'Facebook Member';
+        const sAuthor = /^(online status indicator|active|active now|نشط الآن)$/i.test(rawSAuthor.trim()) ? 'Facebook Member' : rawSAuthor.trim();
+        const rawSAuthorUrl = (actor && (actor.url || (actor.id ? 'https://www.facebook.com/' + actor.id : ''))) || '';
+        const sAuthorUrl = /\\/stories\\//i.test(rawSAuthorUrl) ? '' : cleanFbLink(rawSAuthorUrl);
+        const sKey = sAuthor + '::' + storyMsg.trim().slice(0, 120);
+        if (!seen.has(sKey) && !sentKeys.has(sKey)) {
+          seen.add(sKey);
+          sentKeys.add(sKey);
+          collected.push({
+            authorName: sAuthor,
+            authorProfileUrl: sAuthorUrl,
+            text: storyMsg.trim(),
+            recordKind: isPageTarget ? 'page_ad' : 'comment',
+            postContext: isPageTarget ? 'Facebook Page Ad' : 'Group Post',
+            postUrl: nextCtx.postUrl,
+            commentUrl: nextCtx.postUrl,
+            createdAtIso: toIsoFromFbTs(node.creation_time || node.created_time),
+            timestamp: new Date().toLocaleTimeString(),
+          });
+        }
+      }
+
+      const rawAuthorName = node.author && typeof node.author.name === 'string' ? node.author.name.trim() : '';
+      const authorName = /^(online status indicator|active|active now|نشط الآن)$/i.test(rawAuthorName) ? '' : rawAuthorName;
+      const rawAuthorProfileUrl =
         (node.author && (node.author.url || (node.author.id ? 'https://www.facebook.com/' + node.author.id : ''))) || '';
+      const authorProfileUrl = /\\/stories\\//i.test(rawAuthorProfileUrl) ? '' : cleanFbLink(rawAuthorProfileUrl);
       const text =
         (node.preferred_body && typeof node.preferred_body.text === 'string' && node.preferred_body.text.trim()) ||
         (node.body && typeof node.body.text === 'string' && node.body.text.trim()) ||
         '';
       const isComment =
-        node.__typename === 'Comment' ||
+        isCommentNode ||
         (authorName && text && (node.comment_rendering_instance || node.legacy_fbid || node.created_time));
 
       if (isComment && text.length >= 2) {
@@ -131,13 +259,16 @@ function buildUserscript(ingestUrl: string, dueGroupsUrl: string): string {
         if (!seen.has(key) && !sentKeys.has(key)) {
           seen.add(key);
           sentKeys.add(key);
+          const cleanComment = cleanFbLink(node.url || node.permalink_url) || nextCtx.postUrl;
           collected.push({
             authorName: cleanAuthor,
             authorProfileUrl,
             text,
+            recordKind: 'comment',
             postContext: nextCtx.postContext,
             postUrl: nextCtx.postUrl,
-            commentUrl: node.url || node.permalink_url || nextCtx.postUrl,
+            commentUrl: cleanComment,
+            createdAtIso: toIsoFromFbTs(node.created_time),
             timestamp: new Date().toLocaleTimeString(),
           });
         }
@@ -150,12 +281,12 @@ function buildUserscript(ingestUrl: string, dueGroupsUrl: string): string {
 
     while ((m = scriptRegex.exec(html)) !== null) {
       const raw = (m[1] || '').trim();
-      if (raw.length < 25 || (!raw.includes('"Comment"') && !raw.includes('"preferred_body"'))) continue;
+      if (raw.length < 25 || (!raw.includes('"Comment"') && !raw.includes('"Story"') && !raw.includes('"preferred_body"') && !raw.includes('"ad_archive_id"'))) continue;
       try {
-        walk(JSON.parse(raw), { postUrl: fallbackGroupUrl, postContext: '' }, 0);
+        walk(JSON.parse(raw), { postUrl: cleanFbLink(fallbackGroupUrl) || fallbackGroupUrl, postContext: '' }, 0);
       } catch (e) {}
     }
-    return collected;
+    return { items: collected, postUrls: Array.from(postUrls).slice(0, 15) };
   }
 
   function collectVisibleComments() {
@@ -177,30 +308,47 @@ function buildUserscript(ingestUrl: string, dueGroupsUrl: string): string {
         return match ? match[0] : '';
       }
       const u = raw.split('?')[0];
-      if (/\\/(posts|permalink|reel|watch|photo|events|marketplace|hashtag)\\b/i.test(u)) return '';
+      if (/\\/(stories|posts|permalink|reel|watch|photo|events|marketplace|hashtag)\\b/i.test(u)) return '';
       if (/\\/groups\\/[^/]+\\/?$/i.test(u)) return '';
       return u;
     };
 
-    const pushItem = (authorName, authorProfileUrl, text, postContext, postUrl, commentUrl) => {
+    const isNoiseAuthor = (name) => !name || /^(online status indicator|active|active now|نشط الآن|facebook member)$/i.test(String(name).replace(/\\s+/g, ' ').trim());
+    const pickAuthor = (root, selector) => {
+      if (!root || !root.querySelectorAll) return { name: 'Facebook Member', el: null };
+      for (const el of root.querySelectorAll(selector)) {
+        const txt = (el.textContent || '').replace(/\\s+/g, ' ').trim();
+        if (txt && !isNoiseAuthor(txt) && txt.length <= 70) {
+          return { name: txt, el };
+        }
+      }
+      return { name: 'Facebook Member', el: null };
+    };
+
+    const pushItem = (authorName, authorProfileUrl, text, postContext, postUrl, commentUrl, recordKind) => {
       const cleanText = String(text || '').replace(/\\s+/g, ' ').trim();
-      const cleanAuthor = String(authorName || 'Facebook Member').replace(/\\s+/g, ' ').trim() || 'Facebook Member';
+      const rawAuthor = String(authorName || '').replace(/\\s+/g, ' ').trim();
+      const cleanAuthor = isNoiseAuthor(rawAuthor) ? 'Facebook Member' : rawAuthor;
       if (cleanText.length < 12) return;
       if (/^(Write a public comment|Sell Something|Public group|About|Recent media|See all|Join group)/i.test(cleanText)) return;
       const dedupeKey = cleanAuthor + '::' + cleanText.slice(0, 120);
       if (sentKeys.has(dedupeKey)) return;
       sentKeys.add(dedupeKey);
+      const safePost = cleanFbLink(postUrl) || cleanFbLink(location.href) || getGroupUrl();
+      const safeComment = cleanFbLink(commentUrl) || safePost;
       results.push({
         authorName: cleanAuthor,
         authorProfileUrl,
         text: cleanText,
+        recordKind: recordKind || 'comment',
         postContext: String(postContext || '').slice(0, 200),
-        postUrl: postUrl || getGroupUrl(),
-        commentUrl: commentUrl || postUrl || getGroupUrl(),
+        postUrl: safePost,
+        commentUrl: safeComment,
         timestamp: new Date().toLocaleTimeString(),
       });
     };
 
+    const isPageContext = !location.pathname.startsWith('/groups/');
     const commentNodes = new Set(
       Array.from(document.querySelectorAll('[role="article"]')).filter((el) => {
         const parent = el.parentElement && el.parentElement.closest('[role="article"]');
@@ -214,19 +362,18 @@ function buildUserscript(ingestUrl: string, dueGroupsUrl: string): string {
 
     for (const el of commentNodes) {
       const postRoot = (el.parentElement && el.parentElement.closest('[aria-posinset], [role="article"], [data-pagelet*="FeedUnit"], [role="feed"] > div')) || el.parentElement || document;
-      const postLinkEl = postRoot.querySelector('a[href*="/posts/"], a[href*="/permalink/"], a[href*="story_fbid"], a[href*="multi_permalinks"]');
-      const postUrl = postLinkEl ? postLinkEl.href.split('?')[0] : location.href.split('?')[0];
+      const postUrl = findPostUrl(postRoot);
       const commentLinkEl = el.querySelector('a[href*="comment_id="]');
-      const commentUrl = commentLinkEl ? commentLinkEl.href : postUrl;
-      const authorEl = el.querySelector('a[role="link"] span, h3 a, h4 a, strong');
-      const authorName = ((authorEl && authorEl.textContent) || 'Facebook Member').trim();
-      const authorProfileUrl = cleanProfileUrl(authorEl) || cleanProfileUrl(el.querySelector('a[href*="/user/"], a[href*="profile.php"], a[role="link"]'));
+      const commentUrl = (commentLinkEl && cleanFbLink(commentLinkEl.href)) || postUrl;
+      const author = pickAuthor(el, 'a[role="link"] span, h3 a, h4 a, strong');
+      const authorName = author.name;
+      const authorProfileUrl = cleanProfileUrl(author.el) || cleanProfileUrl(el.querySelector('a[href*="/user/"], a[href*="profile.php"], a[role="link"]:not([href*="/stories/"])'));
       const text = Array.from(el.querySelectorAll('div[dir="auto"], span[dir="auto"]'))
         .map((n) => n.textContent.trim())
         .filter((t) => t.length > 2 && t !== authorName && !/^(Like|Reply|Share|See more|See original|Rate this translation|أعجبني|رد|مشاركة|عرض المزيد)$/i.test(t))
         .join(' ');
       const postTextEl = postRoot.querySelector('[data-ad-rendering-role="story_message"], [data-ad-preview="message"], [data-ad-comet-preview="message"]');
-      pushItem(authorName, authorProfileUrl, text, postTextEl ? postTextEl.textContent : '', postUrl, commentUrl);
+      pushItem(authorName, authorProfileUrl, text, postTextEl ? postTextEl.textContent : '', postUrl, commentUrl, 'comment');
     }
 
     const feedCards = new Set();
@@ -239,11 +386,10 @@ function buildUserscript(ingestUrl: string, dueGroupsUrl: string): string {
     }
     for (const card of feedCards) {
       if (card.closest('[role="complementary"]')) continue;
-      const postLinkEl = card.querySelector('a[href*="/posts/"], a[href*="/permalink/"], a[href*="story_fbid"], a[href*="multi_permalinks"]');
-      const postUrl = postLinkEl ? postLinkEl.href.split('?')[0] : location.href.split('?')[0];
-      const authorEl = card.querySelector('[data-ad-rendering-role="profile_name"] a, [data-ad-rendering-role="profile_name"], h2 a, h3 a, h4 a, strong a, a[role="link"] span');
-      const authorName = ((authorEl && authorEl.textContent) || 'Facebook Member').trim();
-      const authorProfileUrl = cleanProfileUrl(authorEl) || cleanProfileUrl(card.querySelector('a[href*="/user/"], a[href*="profile.php"], h2 a, h3 a'));
+      const postUrl = findPostUrl(card);
+      const author = pickAuthor(card, '[data-ad-rendering-role="profile_name"] a, [data-ad-rendering-role="profile_name"], h2 a, h3 a, h4 a, strong a, a[role="link"] span');
+      const authorName = author.name;
+      const authorProfileUrl = cleanProfileUrl(author.el) || cleanProfileUrl(card.querySelector('a[href*="/user/"], a[href*="profile.php"], h2 a, h3 a'));
       const msgRoot = card.querySelector('[data-ad-rendering-role="story_message"], [data-ad-preview="message"], [data-ad-comet-preview="message"]') || card;
       const text = Array.from(msgRoot.querySelectorAll('div[dir="auto"]'))
         .filter((n) => {
@@ -254,7 +400,15 @@ function buildUserscript(ingestUrl: string, dueGroupsUrl: string): string {
         .filter((t) => t.length > 6 && t !== authorName && !/^(Like|Comment|Share|Message|See more|See original|Rate this translation|Write a public comment|أعجبني|تعليق|مشاركة|عرض المزيد)/i.test(t))
         .slice(0, 8)
         .join(' ');
-      pushItem(authorName, authorProfileUrl, text, 'Group Post', postUrl, postUrl);
+      pushItem(
+        authorName,
+        authorProfileUrl,
+        text,
+        isPageContext ? 'Facebook Page Ad' : 'Group Post',
+        postUrl,
+        postUrl,
+        isPageContext ? 'page_ad' : 'comment'
+      );
     }
     return results;
   }
@@ -276,15 +430,49 @@ function buildUserscript(ingestUrl: string, dueGroupsUrl: string): string {
     });
   }
 
-  function pushOpenGroupTab() {
-    if (!location.pathname.startsWith('/groups/')) return;
+  function fetchDueAndWatchlist() {
+    return new Promise((resolve) => {
+      GM_xmlhttpRequest({
+        method: 'GET',
+        url: DUE_GROUPS_URL,
+        onload: function (res) {
+          try {
+            const parsed = JSON.parse(res.responseText || '{}');
+            resolve({
+              dueGroups: Array.isArray(parsed.dueGroups) ? parsed.dueGroups : [],
+              watchlist: Array.isArray(parsed.watchlist) ? parsed.watchlist : [],
+            });
+          } catch (e) {
+            resolve({ dueGroups: [], watchlist: [] });
+          }
+        },
+        onerror: function () {
+          resolve({ dueGroups: [], watchlist: [] });
+        },
+      });
+    });
+  }
+
+  async function pushOpenGroupTab() {
+    const currentUrl = getGroupUrl();
+    const isGroupTab = location.pathname.startsWith('/groups/');
+    let matchedWatched = null;
+    if (!isGroupTab) {
+      const data = await fetchDueAndWatchlist();
+      matchedWatched = data.watchlist.find((w) => {
+        if (!w || !w.fbGroupId) return false;
+        return currentUrl.toLowerCase().includes(String(w.fbGroupId).toLowerCase());
+      });
+      if (!matchedWatched) return;
+    }
     const comments = collectVisibleComments();
     if (comments.length === 0) return;
-    const groupName = document.title.replace(/\\s*\\|\\s*Facebook$/i, '').trim();
+    const groupName = (matchedWatched && matchedWatched.name) || document.title.replace(/\\s*\\|\\s*Facebook$/i, '').trim();
     void sendToShoroukPulse({
-      groupUrlOrId: getGroupUrl(),
+      groupId: matchedWatched ? matchedWatched.id : undefined,
+      groupUrlOrId: currentUrl,
       groupName,
-      comments: comments.slice(0, 40),
+      comments: comments.slice(0, 60),
     });
   }
 
@@ -292,37 +480,54 @@ function buildUserscript(ingestUrl: string, dueGroupsUrl: string): string {
     if (isPollingDueGroups) return;
     isPollingDueGroups = true;
     try {
-      const dueGroups = await new Promise((resolve) => {
-        GM_xmlhttpRequest({
-          method: 'GET',
-          url: DUE_GROUPS_URL,
-          onload: function (res) {
-            try {
-              const parsed = JSON.parse(res.responseText || '{}');
-              resolve(Array.isArray(parsed.dueGroups) ? parsed.dueGroups : []);
-            } catch (e) {
-              resolve([]);
-            }
-          },
-          onerror: function () {
-            resolve([]);
-          },
-        });
-      });
+      const { dueGroups } = await fetchDueAndWatchlist();
 
       for (const g of dueGroups.slice(0, 3)) {
+        if (!g.fbGroupId || String(g.fbGroupId).toLowerCase() === 'profile.php') continue;
         try {
-          const target = 'https://www.facebook.com/groups/' + encodeURIComponent(g.fbGroupId) + '/?sorting_setting=CHRONOLOGICAL';
-          const resp = await fetch(target, { credentials: 'include' });
-          if (!resp.ok) continue;
-          const html = await resp.text();
-          const comments = extractFromRelayHtml(html, g.url);
+          const allItems = [];
+          const isGroupUrl = String(g.url || '').toLowerCase().includes('/groups/');
+          const isNumericId = /^\\d{5,30}$/.test(String(g.fbGroupId));
+          const feedUrls = isGroupUrl
+            ? [
+                'https://www.facebook.com/groups/' + encodeURIComponent(g.fbGroupId) + '/?sorting_setting=CHRONOLOGICAL',
+                'https://www.facebook.com/groups/' + encodeURIComponent(g.fbGroupId) + '/buy_sell_discussion/?sorting_setting=CHRONOLOGICAL',
+              ]
+            : [
+                String(g.url || ''),
+                isNumericId
+                  ? 'https://www.facebook.com/profile.php?id=' + encodeURIComponent(g.fbGroupId) + '&sk=posts'
+                  : 'https://www.facebook.com/' + encodeURIComponent(g.fbGroupId) + '/posts',
+                isNumericId
+                  ? 'https://www.facebook.com/ads/library/?active_status=active&ad_type=all&country=EG&view_all_page_id=' + encodeURIComponent(g.fbGroupId)
+                  : '',
+              ].filter(Boolean);
+          const postQueue = new Set();
+          for (let i = 0; i < feedUrls.length; i++) {
+            const resp = await fetch(feedUrls[i], { credentials: 'include' });
+            if (!resp.ok) continue;
+            const html = await resp.text();
+            const parsed = extractFromRelayHtml(html, g.url);
+            for (const item of parsed.items) allItems.push(item);
+            for (const pUrl of parsed.postUrls) postQueue.add(pUrl);
+            if (postQueue.size >= 15 && allItems.length >= 25) break;
+          }
+          for (const pUrl of Array.from(postQueue).slice(0, 15)) {
+            try {
+              const pResp = await fetch(pUrl, { credentials: 'include' });
+              if (!pResp.ok) continue;
+              const pHtml = await pResp.text();
+              const pParsed = extractFromRelayHtml(pHtml, g.url);
+              for (const item of pParsed.items) allItems.push(item);
+              if (allItems.length >= 75) break;
+            } catch (e) {}
+          }
           await sendToShoroukPulse({
             groupId: g.id,
             groupUrlOrId: g.url,
             groupName: g.name,
             markSyncedIfEmpty: true,
-            comments: comments.slice(0, 40),
+            comments: allItems.slice(0, 75),
           });
         } catch (e) {}
       }
@@ -503,6 +708,27 @@ export const AutomationCenter: React.FC<AutomationCenterProps> = ({
     }
   };
 
+  const handleToggleTodayOnly = async (group: FacebookGroup) => {
+    setTogglingGroupId(group.id);
+    setSyncNotice(null);
+    try {
+      const res = await fetch(`/api/groups/${group.id}/automation`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ todayOnly: !group.todayOnly }),
+      });
+      const data = (await res.json()) as { group?: FacebookGroup; error?: string };
+      if (!res.ok || !data.group) {
+        throw new Error(data.error || 'Failed to update date filter.');
+      }
+      onGroupUpdated(data.group);
+    } catch (err) {
+      setSyncNotice(err instanceof Error ? err.message : 'Update failed.');
+    } finally {
+      setTogglingGroupId(null);
+    }
+  };
+
   const handleSyncNow = async (group: FacebookGroup) => {
     setSyncingGroupId(group.id);
     setSyncNotice(null);
@@ -673,18 +899,33 @@ export const AutomationCenter: React.FC<AutomationCenterProps> = ({
                       </td>
 
                       <td className="px-4 py-3.5 align-top">
-                        <button
-                          type="button"
-                          disabled={isToggling}
-                          onClick={() => void handleToggleAutoSync(group)}
-                          className={`rounded-md border px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
-                            group.autoSyncEnabled
-                              ? 'border-[#0F766E] bg-[#0F766E]/10 text-[#0F766E]'
-                              : 'border-slate-300 bg-white text-slate-600'
-                          }`}
-                        >
-                          {group.autoSyncEnabled ? 'Auto-Sync On' : 'Paused'}
-                        </button>
+                        <div className="flex flex-col items-start gap-1.5">
+                          <button
+                            type="button"
+                            disabled={isToggling}
+                            onClick={() => void handleToggleAutoSync(group)}
+                            className={`rounded-md border px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                              group.autoSyncEnabled
+                                ? 'border-[#0F766E] bg-[#0F766E]/10 text-[#0F766E]'
+                                : 'border-slate-300 bg-white text-slate-600'
+                            }`}
+                          >
+                            {group.autoSyncEnabled ? 'Auto-Sync On' : 'Paused'}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isToggling}
+                            onClick={() => void handleToggleTodayOnly(group)}
+                            className={`rounded-md border px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                              group.todayOnly
+                                ? 'border-amber-600 bg-amber-50 text-amber-800'
+                                : 'border-slate-200 bg-slate-50 text-slate-600'
+                            }`}
+                            title="Only ingest posts, ads, and comments from today"
+                          >
+                            {group.todayOnly ? "Today's Ads Only" : 'All Recent'}
+                          </button>
+                        </div>
                       </td>
 
                       <td className="px-4 py-3.5 align-top">
@@ -701,6 +942,7 @@ export const AutomationCenter: React.FC<AutomationCenterProps> = ({
                           <option value={30}>Every 30 min</option>
                           <option value={60}>Every 1 hour</option>
                           <option value={360}>Every 6 hours</option>
+                          <option value={1440}>Every day (24h)</option>
                         </select>
                       </td>
 
@@ -818,7 +1060,7 @@ export const AutomationCenter: React.FC<AutomationCenterProps> = ({
               Option 2: Free 24/7 Cloud Scheduler via <span className="font-mono-tabular">FB_SESSION_COOKIE</span> ($0)
             </div>
             <p className="mt-1.5 text-xs leading-relaxed text-slate-600">
-              Want syncing even when your PC/browser is closed? In Firefox DevTools (<span className="font-medium text-slate-800">Storage &gt; Cookies &gt; facebook.com</span>), copy your <span className="font-mono-tabular">c_user=...; xs=...;</span> values into <span className="font-medium text-slate-800">Settings &gt; Secrets</span> as <span className="font-mono-tabular">FB_SESSION_COOKIE</span> (recommended: use a secondary FB account). Apify also offers a free $5/mo starter tier if preferred.
+              Want automatic group + post-comment syncing even when your browser is closed? In Firefox DevTools, open <span className="font-medium text-slate-800">Network</span>, reload Facebook, click the first <span className="font-mono-tabular">www.facebook.com</span> request, right-click <span className="font-medium text-slate-800">Request Headers &gt; Cookie &gt; Copy Value</span>, and paste it into <span className="font-medium text-slate-800">Settings &gt; Secrets</span> as <span className="font-mono-tabular">FB_SESSION_COOKIE</span> (or combine <span className="font-mono-tabular">c_user=...; xs=...; datr=...; fr=...; sb=...</span> from <span className="font-medium text-slate-800">Storage &gt; Cookies</span>).
             </p>
           </div>
         </div>

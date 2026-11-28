@@ -43,36 +43,89 @@ type IngestionMode = 'collector' | 'paste' | 'upload' | 'graph_api';
 const FB_COLLECTOR_SCRIPT = `(() => {
   const results = [];
   const seen = new Set();
-  const cleanUrl = (u) => (u ? String(u).split('&__cft__')[0].split('?__cft__')[0] : '');
-  const cleanProfileUrl = (el) => {
-    if (!el) return '';
-    const link = el.closest ? el.closest('a[href]') : null;
-    const raw = (link && link.href) || el.href || '';
+  const cleanUrl = (raw) => {
+    if (!raw) return '';
+    try {
+      const u = new URL(String(raw), location.origin);
+      if (u.protocol !== 'http:' && u.protocol !== 'https:') return '';
+      for (const k of Array.from(u.searchParams.keys())) {
+        if (/^(__cft__|__xts__|__tn__|__eep__|ref|refid|fref|hc_ref|notif_t|paipv|eav|mibextid|rdid|share_url|sfnsn|fbclid|comment_tracking)/i.test(k)) {
+          u.searchParams.delete(k);
+        }
+      }
+      const p = u.pathname.toLowerCase().replace(/\\/+$/, '') || '/';
+      const hasCid = u.searchParams.has('comment_id') || u.searchParams.has('reply_comment_id');
+      if (p === '/permalink.php' && !u.searchParams.get('story_fbid') && !u.searchParams.get('id') && !hasCid) return '';
+      if (p === '/story.php' && !u.searchParams.get('story_fbid') && !hasCid) return '';
+      if (p === '/profile.php' && !u.searchParams.get('id') && !hasCid) return '';
+      if ((p === '/photo' || p === '/photo.php') && !u.searchParams.get('fbid') && !hasCid) return '';
+      if (p === '/l.php' || p === '/login') return '';
+      return u.toString();
+    } catch (e) {
+      return '';
+    }
+  };
+  const findPostUrl = (root) => {
+    if (root && root.querySelectorAll) {
+      const anchors = root.querySelectorAll('a[href*="/posts/"], a[href*="/permalink/"], a[href*="/permalink.php"], a[href*="story_fbid"], a[href*="multi_permalinks"], a[href*="/videos/"], a[href*="/reel/"], a[href*="/commerce/listing/"], a[href*="/ads/"], a[href*="fbid="]');
+      for (const a of anchors) {
+        if (/comment_id=/i.test(a.href)) continue;
+        const cleaned = cleanUrl(a.href);
+        if (cleaned) return cleaned;
+      }
+    }
+    return cleanUrl(location.href) || location.origin + location.pathname;
+  };
+  const cleanProfileUrl = (elOrUrl) => {
+    if (!elOrUrl) return '';
+    let raw = '';
+    if (typeof elOrUrl === 'string') {
+      raw = elOrUrl;
+    } else {
+      const link = elOrUrl.closest ? elOrUrl.closest('a[href]') : null;
+      raw = (link && link.href) || elOrUrl.href || '';
+    }
     if (!raw || !/facebook\\.com/i.test(raw)) return '';
     if (/profile\\.php/i.test(raw)) {
       const m = raw.match(/https?:\\/\\/[^/]+\\/profile\\.php\\?id=\\d+/i);
       return m ? m[0] : '';
     }
     const u = raw.split('?')[0];
-    if (/\\/(posts|permalink|reel|watch|photo|events|marketplace|hashtag)\\b/i.test(u)) return '';
+    if (/\\/(stories|posts|permalink|reel|watch|photo|events|marketplace|hashtag)\\b/i.test(u)) return '';
     if (/\\/groups\\/[^/]+\\/?$/i.test(u)) return '';
     return u;
   };
-  const pushItem = (authorName, authorProfileUrl, text, postContext, postUrl, commentUrl) => {
+  const isNoiseAuthor = (name) => !name || /^(online status indicator|active|active now|نشط الآن|facebook member)$/i.test(String(name).replace(/\\s+/g, ' ').trim());
+  const pickAuthor = (root, selector) => {
+    if (!root || !root.querySelectorAll) return { name: 'Facebook Member', el: null };
+    for (const el of root.querySelectorAll(selector)) {
+      const txt = (el.textContent || '').replace(/\\s+/g, ' ').trim();
+      if (txt && !isNoiseAuthor(txt) && txt.length <= 70) {
+        return { name: txt, el };
+      }
+    }
+    return { name: 'Facebook Member', el: null };
+  };
+  const isPageTab = !location.pathname.startsWith('/groups/');
+  const pushItem = (authorName, authorProfileUrl, text, postContext, postUrl, commentUrl, recordKind) => {
     const cleanText = String(text || '').replace(/\\s+/g, ' ').trim();
-    const cleanAuthor = String(authorName || 'Facebook Member').replace(/\\s+/g, ' ').trim() || 'Facebook Member';
+    const rawAuthor = String(authorName || '').replace(/\\s+/g, ' ').trim();
+    const cleanAuthor = isNoiseAuthor(rawAuthor) ? 'Facebook Member' : rawAuthor;
     if (cleanText.length < 12) return;
     if (/^(Write a public comment|Sell Something|Public group|About|Recent media|See all|Join group)/i.test(cleanText)) return;
     const key = cleanAuthor.toLowerCase() + '::' + cleanText.slice(0, 120).toLowerCase();
     if (seen.has(key)) return;
     seen.add(key);
+    const safePostUrl = cleanUrl(postUrl) || cleanUrl(location.href) || location.origin + location.pathname;
+    const safeCommentUrl = cleanUrl(commentUrl) || safePostUrl;
     results.push({
       authorName: cleanAuthor,
-      authorProfileUrl: cleanUrl(authorProfileUrl),
+      authorProfileUrl: cleanProfileUrl(authorProfileUrl),
       text: cleanText,
+      recordKind: recordKind || 'comment',
       postContext: String(postContext || '').slice(0, 200),
-      postUrl: cleanUrl(postUrl) || location.href.split('?')[0],
-      commentUrl: cleanUrl(commentUrl) || cleanUrl(postUrl) || location.href.split('?')[0],
+      postUrl: safePostUrl,
+      commentUrl: safeCommentUrl,
       timestamp: 'Live FB Tab',
     });
   };
@@ -90,13 +143,12 @@ const FB_COLLECTOR_SCRIPT = `(() => {
   }
   for (const el of commentNodes) {
     const postRoot = (el.parentElement && el.parentElement.closest('[aria-posinset], [role="article"], [data-pagelet*="FeedUnit"], [role="feed"] > div')) || el.parentElement || document;
-    const postLinkEl = postRoot.querySelector('a[href*="/posts/"], a[href*="/permalink/"], a[href*="story_fbid"], a[href*="multi_permalinks"]');
-    const postUrl = postLinkEl ? postLinkEl.href.split('?')[0] : location.href.split('?')[0];
+    const postUrl = findPostUrl(postRoot);
     const commentLinkEl = el.querySelector('a[href*="comment_id="]');
-    const commentUrl = commentLinkEl ? commentLinkEl.href : postUrl;
-    const authorEl = el.querySelector('a[role="link"] span, h3 a, h4 a, strong');
-    const authorName = (authorEl && authorEl.textContent) || 'Facebook Member';
-    const authorProfileUrl = cleanProfileUrl(authorEl) || cleanProfileUrl(el.querySelector('a[href*="/user/"], a[href*="profile.php"], a[role="link"]'));
+    const commentUrl = (commentLinkEl && cleanUrl(commentLinkEl.href)) || postUrl;
+    const author = pickAuthor(el, 'a[role="link"] span, h3 a, h4 a, strong');
+    const authorName = author.name;
+    const authorProfileUrl = cleanProfileUrl(author.el) || cleanProfileUrl(el.querySelector('a[href*="/user/"], a[href*="profile.php"], a[role="link"]:not([href*="/stories/"])'));
     const text = Array.from(el.querySelectorAll('div[dir="auto"], span[dir="auto"]'))
       .map((n) => n.textContent.trim())
       .filter((t) => t.length > 2 && t !== authorName && !/^(Like|Reply|Share|See more|See original|Rate this translation|أعجبني|رد|مشاركة|عرض المزيد)$/i.test(t))
@@ -126,11 +178,10 @@ const FB_COLLECTOR_SCRIPT = `(() => {
   }
   for (const card of feedCards) {
     if (card.closest('[role="complementary"]')) continue;
-    const postLinkEl = card.querySelector('a[href*="/posts/"], a[href*="/permalink/"], a[href*="story_fbid"], a[href*="multi_permalinks"]');
-    const postUrl = postLinkEl ? postLinkEl.href.split('?')[0] : location.href.split('?')[0];
-    const authorEl = card.querySelector('[data-ad-rendering-role="profile_name"] a, [data-ad-rendering-role="profile_name"], h2 a, h3 a, h4 a, strong a, a[role="link"] span');
-    const authorName = (authorEl && authorEl.textContent) || 'Facebook Member';
-    const authorProfileUrl = cleanProfileUrl(authorEl) || cleanProfileUrl(card.querySelector('a[href*="/user/"], a[href*="profile.php"], h2 a, h3 a'));
+    const postUrl = findPostUrl(card);
+    const author = pickAuthor(card, '[data-ad-rendering-role="profile_name"] a, [data-ad-rendering-role="profile_name"], h2 a, h3 a, h4 a, strong a, a[role="link"] span');
+    const authorName = author.name;
+    const authorProfileUrl = cleanProfileUrl(author.el) || cleanProfileUrl(card.querySelector('a[href*="/user/"], a[href*="profile.php"], h2 a, h3 a'));
     const msgRoot = card.querySelector('[data-ad-rendering-role="story_message"], [data-ad-preview="message"], [data-ad-comet-preview="message"]') || card;
     const text = Array.from(msgRoot.querySelectorAll('div[dir="auto"]'))
       .filter((n) => {
@@ -141,7 +192,15 @@ const FB_COLLECTOR_SCRIPT = `(() => {
       .filter((t) => t.length > 6 && t !== authorName && !/^(Like|Comment|Share|Message|See more|See original|Rate this translation|Write a public comment|أعجبني|تعليق|مشاركة|عرض المزيد)/i.test(t))
       .slice(0, 8)
       .join(' ');
-    pushItem(authorName, authorProfileUrl, text, 'Group Post', postUrl, postUrl);
+    pushItem(
+      authorName,
+      authorProfileUrl,
+      text,
+      isPageTab ? 'Facebook Page Ad' : 'Group Post',
+      postUrl,
+      postUrl,
+      isPageTab ? 'page_ad' : 'comment'
+    );
   }
 
   // 3. Embedded Facebook Relay JSON payloads (<script type="application/json">)
@@ -149,26 +208,36 @@ const FB_COLLECTOR_SCRIPT = `(() => {
     if (depth > 28 || !node || typeof node !== 'object') return;
     if (Array.isArray(node)) { for (const x of node) walkRelay(x, ctx, depth + 1); return; }
     let nextCtx = ctx;
-    const sUrl = (node.story && (node.story.wwwURL || node.story.url)) || node.wwwURL || node.permalink_url || '';
+    const isCommentNode = node.__typename === 'Comment';
+    const rawSUrl = !isCommentNode ? ((node.story && (node.story.wwwURL || node.story.url)) || node.wwwURL || node.permalink_url || '') : '';
+    const sUrl = rawSUrl && !/comment_id=/i.test(rawSUrl) ? cleanUrl(rawSUrl) : '';
     const sMsg = (node.story && node.story.message && node.story.message.text) || (node.__typename === 'Story' && node.message && node.message.text) || '';
     if (sUrl || sMsg) nextCtx = { postUrl: sUrl || ctx.postUrl, postContext: sMsg || ctx.postContext };
     const aName = node.author && typeof node.author.name === 'string' ? node.author.name : '';
     const aUrl = (node.author && (node.author.url || (node.author.id ? 'https://www.facebook.com/' + node.author.id : ''))) || '';
     const cText = (node.preferred_body && node.preferred_body.text) || (node.body && node.body.text) || '';
-    if (cText && (node.__typename === 'Comment' || (aName && (node.comment_rendering_instance || node.legacy_fbid)))) {
+    if (cText && (isCommentNode || (aName && (node.comment_rendering_instance || node.legacy_fbid)))) {
       pushItem(aName, aUrl, cText, nextCtx.postContext, nextCtx.postUrl, node.url || node.permalink_url || nextCtx.postUrl);
     } else if (node.__typename === 'Story' && sMsg) {
       const actor = node.actors && node.actors[0];
       const sAuthor = (actor && actor.name) || aName || 'Facebook Member';
       const sAuthorUrl = (actor && (actor.url || (actor.id ? 'https://www.facebook.com/' + actor.id : ''))) || aUrl;
-      pushItem(sAuthor, sAuthorUrl, sMsg, 'Group Post', sUrl || nextCtx.postUrl, sUrl || nextCtx.postUrl);
+      pushItem(
+        sAuthor,
+        sAuthorUrl,
+        sMsg,
+        isPageTab ? 'Facebook Page Ad' : 'Group Post',
+        sUrl || nextCtx.postUrl,
+        sUrl || nextCtx.postUrl,
+        isPageTab ? 'page_ad' : 'comment'
+      );
     }
     for (const v of Object.values(node)) { if (v && typeof v === 'object') walkRelay(v, nextCtx, depth + 1); }
   };
   for (const s of document.querySelectorAll('script[type="application/json"]')) {
     const raw = (s.textContent || '').trim();
     if (raw.length < 30 || (!raw.includes('"Comment"') && !raw.includes('"Story"') && !raw.includes('"preferred_body"'))) continue;
-    try { walkRelay(JSON.parse(raw), { postUrl: location.href.split('?')[0], postContext: '' }, 0); } catch (e) {}
+    try { walkRelay(JSON.parse(raw), { postUrl: cleanUrl(location.href) || (location.origin + location.pathname), postContext: '' }, 0); } catch (e) {}
   }
 
   const out = JSON.stringify(results, null, 2);
