@@ -11,13 +11,18 @@ import {
   syncGroupAutomatically,
 } from './src/server/automationEngine.ts';
 import { extractLeadsFromInput } from './src/server/geminiExtractor.ts';
+import { extractLeadsLocally } from './src/server/localLeadExtractor.ts';
+import {
+  filterLeads,
+  type SegmentFilter,
+} from './src/lib/leadFilters.ts';
 import {
   buildFacebookPeopleSearchUrl,
   buildMessengerTemplate,
   buildMessengerUrl,
   buildPreparedMessengerUrl,
+  buildWhatsAppReadyLink,
   buildWhatsAppTemplate,
-  buildWhatsAppUrl,
   cleanFacebookPostOrCommentUrl,
   resolveFacebookLinks,
 } from './src/lib/messenger.ts';
@@ -39,6 +44,7 @@ import {
 import type {
   CommentInputItem,
   ExtractionBatch,
+  ExtractionEngine,
   FacebookGroup,
   LeadStatus,
   SourceMethod,
@@ -52,6 +58,35 @@ const VALID_STATUSES: LeadStatus[] = [
   'Closed',
   'Ignored',
 ];
+
+const VALID_EXPORT_SEGMENTS: SegmentFilter[] = [
+  'qualified',
+  'renter',
+  'page_ads',
+  'hot',
+  'phones',
+  'new',
+  'brokers',
+];
+
+function resolveExportFilterOptions(req: Request) {
+  const rawSegment =
+    typeof req.query.segment === 'string' ? req.query.segment.trim() : '';
+  const segment: SegmentFilter = VALID_EXPORT_SEGMENTS.includes(
+    rawSegment as SegmentFilter
+  )
+    ? (rawSegment as SegmentFilter)
+    : req.query.includeBrokers === 'true'
+      ? 'brokers'
+      : 'qualified';
+  const rawGroupId =
+    typeof req.query.groupId === 'string' ? req.query.groupId.trim() : '';
+  const groupId = rawGroupId && rawGroupId !== 'all' ? rawGroupId : 'all';
+  const todayOnly = req.query.todayOnly === 'true';
+  const searchQuery =
+    typeof req.query.q === 'string' ? req.query.q.trim() : '';
+  return { groupId, segment, todayOnly, searchQuery };
+}
 
 function sanitizeCsvCell(value: string): string {
   const str = String(value ?? '');
@@ -162,7 +197,7 @@ async function createApp() {
         lastSyncedAt: null,
         totalCommentsScanned: 0,
         autoSyncEnabled: true,
-        syncIntervalMinutes: 30,
+        syncIntervalMinutes: 1,
         todayOnly: false,
         lastAutoSyncStatus: 'idle',
         lastAutoSyncMessage: '',
@@ -206,6 +241,7 @@ async function createApp() {
         rawText?: string;
         comments?: CommentInputItem[];
         sourceMethod?: SourceMethod;
+        engine?: ExtractionEngine;
       };
 
       const groupId = typeof body.groupId === 'string' ? body.groupId.trim() : '';
@@ -299,7 +335,17 @@ async function createApp() {
         }
       }
 
-      const extraction = await extractLeadsFromInput({
+      const hasGeminiKey = Boolean(process.env.GEMINI_API_KEY?.trim());
+      const resolvedEngine: 'local' | 'gemini' =
+        body.engine === 'local'
+          ? 'local'
+          : body.engine === 'gemini'
+            ? 'gemini'
+            : hasGeminiKey
+              ? 'gemini'
+              : 'local';
+
+      const extractionInput = {
         groupId: group.id,
         groupName: group.name,
         postContext: typeof body.postContext === 'string' ? body.postContext : '',
@@ -310,7 +356,12 @@ async function createApp() {
         rawText: rawTextValue,
         comments: parsedComments,
         sourceMethod,
-      });
+      };
+
+      const extraction =
+        resolvedEngine === 'local'
+          ? extractLeadsLocally(extractionInput)
+          : await extractLeadsFromInput(extractionInput);
 
       const hotCount = extraction.leads.filter(
         (l) => !l.isBrokerOrSpam && l.temperature === 'Hot'
@@ -322,6 +373,7 @@ async function createApp() {
         groupId: group.id,
         groupName: group.name,
         sourceMethod,
+        engineUsed: resolvedEngine,
         commentsProcessed: extraction.commentsProcessed,
         leadsFound: extraction.leads.length - brokersCount,
         hotLeadsFound: hotCount,
@@ -340,6 +392,7 @@ async function createApp() {
         addedLeads: persisted.addedLeads,
         batch: persisted.batch,
         duplicatesSkipped: extraction.leads.length - persisted.addedLeads.length,
+        engineUsed: resolvedEngine,
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Lead extraction failed.';
@@ -529,7 +582,7 @@ async function createApp() {
             lastSyncedAt: null,
             totalCommentsScanned: 0,
             autoSyncEnabled: true,
-            syncIntervalMinutes: 30,
+            syncIntervalMinutes: 1,
             lastAutoSyncStatus: 'idle',
             lastAutoSyncMessage: '',
           });
@@ -633,15 +686,8 @@ async function createApp() {
   app.get('/api/leads/export.csv', async (req: Request, res: Response) => {
     try {
       const store = await readStore();
-      const groupId =
-        typeof req.query.groupId === 'string' ? req.query.groupId : '';
-      const includeBrokers = req.query.includeBrokers === 'true';
-
-      const rows = store.leads.filter((lead) => {
-        if (groupId && lead.groupId !== groupId) return false;
-        if (!includeBrokers && lead.isBrokerOrSpam) return false;
-        return true;
-      });
+      const filterOpts = resolveExportFilterOptions(req);
+      const rows = filterLeads(store.leads, filterOpts);
 
       const appBaseUrl = resolveAppBaseUrl(req);
       const groupUrlMap = new Map(store.groups.map((g) => [g.id, g.url]));
@@ -658,10 +704,11 @@ async function createApp() {
         'Area',
         'Payment',
         'Phone Numbers',
-        'WhatsApp Link',
-        'Messenger Link',
+        'WhatsApp Message',
+        'WhatsApp Ready Link',
+        'Messenger Message',
+        'Messenger Ready Link',
         'Outreach Prep Link',
-        'Prepared Message',
         'Contact Channel',
         'Post / Ad Link',
         'Comment Link',
@@ -674,14 +721,13 @@ async function createApp() {
       const lines = [
         headers.map(sanitizeCsvCell).join(','),
         ...rows.map((l) => {
-          const hasPhone = l.phoneNumbers.length > 0;
           const messengerMsg = buildMessengerTemplate(l);
           const whatsappMsg = buildWhatsAppTemplate(l);
-          const preparedMsg = hasPhone ? whatsappMsg : messengerMsg;
-          const whatsappLink = hasPhone
-            ? buildWhatsAppUrl(l.phoneNumbers[0], whatsappMsg) || ''
-            : '';
-          const messengerLink =
+          const whatsappReadyLink = buildWhatsAppReadyLink(
+            l.phoneNumbers[0],
+            whatsappMsg
+          );
+          const messengerReadyLink =
             buildPreparedMessengerUrl(l.authorProfileUrl, messengerMsg) || '';
           const prepLink = `${appBaseUrl}/?prepareLead=${encodeURIComponent(l.id)}`;
           const fbLinks = resolveFacebookLinks(l, groupUrlMap.get(l.groupId));
@@ -698,10 +744,11 @@ async function createApp() {
             l.areaSqm,
             l.paymentPreference,
             l.phoneNumbers.join(' / '),
-            whatsappLink,
-            messengerLink,
+            whatsappMsg,
+            whatsappReadyLink,
+            messengerMsg,
+            messengerReadyLink,
             prepLink,
-            preparedMsg,
             l.contactChannel,
             fbLinks.adOrPostUrl || '',
             fbLinks.commentDirectUrl || fbLinks.adOrPostUrl || '',
@@ -719,7 +766,7 @@ async function createApp() {
       res.setHeader('Content-Type', 'text/csv; charset=utf-8');
       res.setHeader(
         'Content-Disposition',
-        `attachment; filename="shorouk-leads-${new Date().toISOString().slice(0, 10)}.csv"`
+        `attachment; filename="shorouk-leads-${filterOpts.segment}-${new Date().toISOString().slice(0, 10)}.csv"`
       );
       res.send(csvWithBom);
     } catch (err) {
@@ -732,26 +779,18 @@ async function createApp() {
   app.get('/api/leads/export.html', async (req: Request, res: Response) => {
     try {
       const store = await readStore();
-      const groupId =
-        typeof req.query.groupId === 'string' ? req.query.groupId : '';
-      const includeBrokers = req.query.includeBrokers === 'true';
-
-      const rows = store.leads.filter((lead) => {
-        if (groupId && lead.groupId !== groupId) return false;
-        if (!includeBrokers && lead.isBrokerOrSpam) return false;
-        return true;
-      });
+      const filterOpts = resolveExportFilterOptions(req);
+      const rows = filterLeads(store.leads, filterOpts);
 
       const groupUrlMap = new Map(store.groups.map((g) => [g.id, g.url]));
 
       const items = rows.map((l) => {
-        const hasPhone = l.phoneNumbers.length > 0;
         const messengerMsg = buildMessengerTemplate(l);
         const whatsappMsg = buildWhatsAppTemplate(l);
-        const preparedMsg = hasPhone ? whatsappMsg : messengerMsg;
-        const whatsappUrl = hasPhone
-          ? buildWhatsAppUrl(l.phoneNumbers[0], whatsappMsg)
-          : null;
+        const whatsappReadyUrl = buildWhatsAppReadyLink(
+          l.phoneNumbers[0],
+          whatsappMsg
+        );
         const messengerUrl = buildPreparedMessengerUrl(
           l.authorProfileUrl,
           messengerMsg
@@ -772,8 +811,9 @@ async function createApp() {
           temperature: l.temperature,
           phoneNumbers: l.phoneNumbers,
           rawComment: l.rawComment,
-          preparedMsg,
-          whatsappUrl,
+          whatsappMsg,
+          whatsappReadyUrl,
+          messengerMsg,
           messengerUrl,
           adOrPostUrl: fbLinks.adOrPostUrl,
           commentDirectUrl: fbLinks.commentDirectUrl,
@@ -784,37 +824,45 @@ async function createApp() {
 
       const cardsHtml = items
         .map((item, idx) => {
-          const safeTarget =
-            item.whatsappUrl ||
+          const messengerTarget =
             item.messengerUrl ||
             item.fallbackCommentUrl ||
             item.searchUrl ||
             '';
-          const actionLabel = item.whatsappUrl
-            ? 'Copy & Open WhatsApp'
-            : item.messengerUrl
-              ? 'Copy & Open Messenger'
-              : item.fallbackCommentUrl
-                ? 'Copy & Open Comment to DM'
-                : item.searchUrl
-                  ? 'Copy & Find on Facebook'
-                  : 'Copy Prepared Message';
+          const messengerLabel = item.messengerUrl
+            ? 'Copy & Open Messenger'
+            : item.fallbackCommentUrl
+              ? 'Copy & Open Comment to DM'
+              : item.searchUrl
+                ? 'Copy & Find on Facebook'
+                : 'Copy Messenger Message';
           return `<article class="card" data-idx="${idx}">
             <div class="meta">
               <div>
                 <h2 dir="auto">${escapeHtml(item.authorName)}</h2>
                 <p class="sub" dir="auto">${escapeHtml(item.intent)} · ${escapeHtml(item.temperature)} · ${escapeHtml(item.district)} · ${escapeHtml(item.budgetText)} · ${escapeHtml(item.groupName)}</p>
               </div>
-              <span class="tag">${item.phoneNumbers.length > 0 ? escapeHtml(item.phoneNumbers[0]) : 'No Phone — Messenger'}</span>
+              <span class="tag">${item.phoneNumbers.length > 0 ? escapeHtml(item.phoneNumbers[0]) : 'No Phone — Ready Link Available'}</span>
             </div>
             <blockquote dir="auto">${escapeHtml(item.rawComment)}</blockquote>
-            <label>Prepared Contract / Follow-up Message</label>
-            <textarea dir="rtl" rows="4" id="msg-${idx}">${escapeHtml(item.preparedMsg)}</textarea>
-            <div class="actions">
-              <button type="button" class="btn-primary" onclick="openPrepared(${idx}, ${escapeHtml(JSON.stringify(safeTarget))})">${escapeHtml(actionLabel)}</button>
-              ${item.searchUrl && !item.messengerUrl && !item.whatsappUrl ? `<button type="button" class="btn-secondary" onclick="openPrepared(${idx}, ${escapeHtml(JSON.stringify(item.searchUrl))})">Find on Facebook</button>` : ''}
-              ${item.adOrPostUrl ? `<a class="btn-link" href="${escapeHtml(item.adOrPostUrl)}" target="_blank" rel="noopener noreferrer">Open Facebook Ad / Post</a>` : ''}
-              ${item.commentDirectUrl ? `<a class="btn-link" href="${escapeHtml(item.commentDirectUrl)}" target="_blank" rel="noopener noreferrer">Open Comment</a>` : ''}
+            <div class="grid">
+              <div>
+                <label>WhatsApp Ready Message (Arabic)</label>
+                <textarea dir="rtl" rows="4" id="wa-msg-${idx}">${escapeHtml(item.whatsappMsg)}</textarea>
+                <div class="actions">
+                  <button type="button" class="btn-primary" onclick="openWhatsApp(${idx}, ${escapeHtml(JSON.stringify(item.whatsappReadyUrl))})">${item.phoneNumbers.length > 0 ? 'Copy & Open WhatsApp' : 'Copy & Open WhatsApp Link'}</button>
+                  <button type="button" class="btn-secondary" onclick="copyWhatsAppLink(${idx}, ${escapeHtml(JSON.stringify(item.whatsappReadyUrl))})">Copy Ready Link</button>
+                </div>
+              </div>
+              <div>
+                <label>Messenger Ready Message (Arabic)</label>
+                <textarea dir="rtl" rows="4" id="fb-msg-${idx}">${escapeHtml(item.messengerMsg)}</textarea>
+                <div class="actions">
+                  <button type="button" class="btn-secondary" onclick="openMessenger(${idx}, ${escapeHtml(JSON.stringify(messengerTarget))})">${escapeHtml(messengerLabel)}</button>
+                  ${item.adOrPostUrl ? `<a class="btn-link" href="${escapeHtml(item.adOrPostUrl)}" target="_blank" rel="noopener noreferrer">Open Facebook Ad / Post</a>` : ''}
+                  ${item.commentDirectUrl ? `<a class="btn-link" href="${escapeHtml(item.commentDirectUrl)}" target="_blank" rel="noopener noreferrer">Open Comment</a>` : ''}
+                </div>
+              </div>
             </div>
           </article>`;
         })
@@ -825,10 +873,10 @@ async function createApp() {
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>ShoroukPulse Outreach Sheet (${escapeHtml(new Date().toISOString().slice(0, 10))})</title>
+  <title>ShoroukPulse Outreach Sheet (${escapeHtml(filterOpts.segment)} · ${escapeHtml(new Date().toISOString().slice(0, 10))})</title>
   <style>
     body { font-family: system-ui, -apple-system, sans-serif; background: #f8fafc; color: #0f172a; margin: 0; padding: 24px; }
-    .wrap { max-width: 960px; margin: 0 auto; }
+    .wrap { max-width: 1080px; margin: 0 auto; }
     header { margin-bottom: 20px; border-bottom: 1px solid #cbd5e1; padding-bottom: 12px; }
     h1 { margin: 0 0 6px; font-size: 20px; }
     .hint { margin: 0; font-size: 13px; color: #475569; }
@@ -837,13 +885,15 @@ async function createApp() {
     h2 { margin: 0; font-size: 16px; }
     .sub { margin: 4px 0 0; font-size: 12px; color: #64748b; }
     .tag { font-size: 12px; font-weight: 600; color: #0f766e; background: #f0fdfa; border: 1px solid #99f6e4; padding: 4px 10px; border-radius: 999px; }
-    blockquote { margin: 10px 0; padding: 10px 12px; background: #f8fafc; border-left: 3px solid #cbd5e1; font-size: 13px; color: #334155; }
+    blockquote { margin: 10px 0 14px; padding: 10px 12px; background: #f8fafc; border-left: 3px solid #cbd5e1; font-size: 13px; color: #334155; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 14px; }
     label { display: block; font-size: 12px; font-weight: 600; color: #475569; margin-bottom: 6px; }
     textarea { width: 100%; box-sizing: border-box; border: 1px solid #cbd5e1; border-radius: 8px; padding: 10px; font-family: inherit; font-size: 13px; }
     .actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; align-items: center; }
     .btn-primary { background: #0f766e; color: #fff; border: 0; border-radius: 8px; padding: 9px 14px; font-size: 13px; font-weight: 600; cursor: pointer; }
     .btn-primary:hover { background: #0d655e; }
     .btn-secondary { background: #fff; color: #0f172a; border: 1px solid #cbd5e1; border-radius: 8px; padding: 8px 12px; font-size: 13px; font-weight: 500; cursor: pointer; }
+    .btn-secondary:hover { background: #f8fafc; }
     .btn-link { color: #0f766e; font-size: 12px; font-weight: 600; text-decoration: none; margin-left: 4px; }
     .btn-link:hover { text-decoration: underline; }
     #toast { position: fixed; bottom: 18px; right: 18px; background: #0f172a; color: #fff; padding: 10px 14px; border-radius: 8px; font-size: 12px; display: none; }
@@ -852,12 +902,12 @@ async function createApp() {
 <body>
   <div class="wrap">
     <header>
-      <h1>ShoroukPulse Messenger &amp; WhatsApp Outreach Sheet</h1>
-      <p class="hint">${items.length} leads exported. Clicking any button copies the prepared Arabic contract message to your clipboard and opens Messenger or WhatsApp directly.</p>
+      <h1>ShoroukPulse WhatsApp &amp; Messenger Outreach Sheet</h1>
+      <p class="hint">${items.length} leads exported (segment: ${escapeHtml(filterOpts.segment)}). Every lead has a ready Arabic WhatsApp message + clickable WhatsApp link and a ready Messenger message.</p>
     </header>
     ${cardsHtml || '<p>No leads matched this export filter.</p>'}
   </div>
-  <div id="toast">Message copied to clipboard!</div>
+  <div id="toast">Copied to clipboard!</div>
   <script>
     function showToast(msg) {
       var t = document.getElementById('toast');
@@ -865,13 +915,39 @@ async function createApp() {
       t.style.display = 'block';
       setTimeout(function () { t.style.display = 'none'; }, 2400);
     }
-    async function openPrepared(idx, url) {
-      var ta = document.getElementById('msg-' + idx);
+    function buildDynamicWhatsAppUrl(baseUrl, text) {
+      var base = (baseUrl || 'https://wa.me/').split('?')[0];
+      return text ? base + '?text=' + encodeURIComponent(text) : base;
+    }
+    async function openWhatsApp(idx, baseUrl) {
+      var ta = document.getElementById('wa-msg-' + idx);
       var text = ta ? ta.value : '';
       try {
         if (navigator.clipboard && text) {
           await navigator.clipboard.writeText(text);
-          showToast('Prepared contract message copied! Opening chat...');
+          showToast('WhatsApp message copied! Opening WhatsApp...');
+        }
+      } catch (e) {}
+      window.open(buildDynamicWhatsAppUrl(baseUrl, text), '_blank', 'noopener,noreferrer');
+    }
+    async function copyWhatsAppLink(idx, baseUrl) {
+      var ta = document.getElementById('wa-msg-' + idx);
+      var text = ta ? ta.value : '';
+      var readyUrl = buildDynamicWhatsAppUrl(baseUrl, text);
+      try {
+        if (navigator.clipboard) {
+          await navigator.clipboard.writeText(readyUrl);
+          showToast('WhatsApp ready link copied!');
+        }
+      } catch (e) {}
+    }
+    async function openMessenger(idx, url) {
+      var ta = document.getElementById('fb-msg-' + idx);
+      var text = ta ? ta.value : '';
+      try {
+        if (navigator.clipboard && text) {
+          await navigator.clipboard.writeText(text);
+          showToast('Messenger message copied!');
         }
       } catch (e) {}
       if (url) {
@@ -890,7 +966,7 @@ async function createApp() {
       res.setHeader('Content-Type', 'text/html; charset=utf-8');
       res.setHeader(
         'Content-Disposition',
-        `attachment; filename="shorouk-outreach-${new Date().toISOString().slice(0, 10)}.html"`
+        `attachment; filename="shorouk-outreach-${filterOpts.segment}-${new Date().toISOString().slice(0, 10)}.html"`
       );
       res.send(htmlDoc);
     } catch (err) {

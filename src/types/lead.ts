@@ -34,6 +34,8 @@ export type SourceMethod =
   | 'file_import'
   | 'facebook_graph_api';
 
+export type ExtractionEngine = 'auto' | 'local' | 'gemini';
+
 export type AutoSyncStatus = 'idle' | 'success' | 'error' | 'needs_connector';
 
 export interface FacebookGroup {
@@ -55,6 +57,8 @@ export interface FacebookGroup {
 
 export interface AutomationStatus {
   hasGeminiKey: boolean;
+  hasLocalExtractor?: boolean;
+  defaultEngine?: 'local' | 'gemini';
   hasFacebookCookie: boolean;
   hasApifyToken: boolean;
   hasFacebookToken: boolean;
@@ -99,6 +103,7 @@ export interface ExtractionBatch {
   groupId: string;
   groupName: string;
   sourceMethod: SourceMethod;
+  engineUsed?: 'local' | 'gemini';
   commentsProcessed: number;
   leadsFound: number;
   hotLeadsFound: number;

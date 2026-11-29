@@ -355,7 +355,12 @@ function walkRelayJson(
   }
 
   // Capture Story post itself as an extractable Page Ad (for Pages) or Group Post
-  if (typename === 'Story' && storyText.length >= 12) {
+  const isSponsoredStory = Boolean(
+    obj.sponsored_data ||
+      obj.is_sponsored === true ||
+      asRecord(obj.story)?.sponsored_data
+  );
+  if (typename === 'Story' && storyText.length >= 12 && !isSponsoredStory) {
     const actors = Array.isArray(obj.actors) ? obj.actors : [];
     const firstActor = asRecord(actors[0]);
     const storyAuthor = cleanAuthorName(

@@ -27,6 +27,7 @@ import type {
 interface ExtractStudioProps {
   groups: FacebookGroup[];
   initialGroupId?: string;
+  hasGeminiKey?: boolean;
   onOpenAddGroup: () => void;
   onGroupCreated: (group: FacebookGroup) => void;
   onExtracted: (payload: {
@@ -176,8 +177,18 @@ const FB_COLLECTOR_SCRIPT = `(() => {
       }
     }
   }
+  const isSponsoredCard = (card) => {
+    if (!card || !card.querySelector) return false;
+    if (card.querySelector('a[href*="/ads/about"], a[href*="ad_id="], [aria-label="Sponsored"], [aria-label="مُموَّل"], [aria-label="ممول"]')) return true;
+    const headerSpans = card.querySelectorAll('a[role="link"], span');
+    for (const s of Array.from(headerSpans).slice(0, 25)) {
+      const t = (s.textContent || '').replace(/\\s+/g, ' ').trim();
+      if (/^(Sponsored|مُموَّل|ممول)$/i.test(t)) return true;
+    }
+    return false;
+  };
   for (const card of feedCards) {
-    if (card.closest('[role="complementary"]')) continue;
+    if (card.closest('[role="complementary"]') || isSponsoredCard(card)) continue;
     const postUrl = findPostUrl(card);
     const author = pickAuthor(card, '[data-ad-rendering-role="profile_name"] a, [data-ad-rendering-role="profile_name"], h2 a, h3 a, h4 a, strong a, a[role="link"] span');
     const authorName = author.name;
@@ -218,7 +229,7 @@ const FB_COLLECTOR_SCRIPT = `(() => {
     const cText = (node.preferred_body && node.preferred_body.text) || (node.body && node.body.text) || '';
     if (cText && (isCommentNode || (aName && (node.comment_rendering_instance || node.legacy_fbid)))) {
       pushItem(aName, aUrl, cText, nextCtx.postContext, nextCtx.postUrl, node.url || node.permalink_url || nextCtx.postUrl);
-    } else if (node.__typename === 'Story' && sMsg) {
+    } else if (node.__typename === 'Story' && sMsg && !node.sponsored_data && node.is_sponsored !== true && !(node.story && node.story.sponsored_data)) {
       const actor = node.actors && node.actors[0];
       const sAuthor = (actor && actor.name) || aName || 'Facebook Member';
       const sAuthorUrl = (actor && (actor.url || (actor.id ? 'https://www.facebook.com/' + actor.id : ''))) || aUrl;
@@ -310,6 +321,7 @@ function parseUploadedFileContent(
 export const ExtractStudio: React.FC<ExtractStudioProps> = ({
   groups,
   initialGroupId,
+  hasGeminiKey = false,
   onOpenAddGroup,
   onGroupCreated,
   onExtracted,
@@ -320,6 +332,9 @@ export const ExtractStudio: React.FC<ExtractStudioProps> = ({
     initialGroupId || groups[0]?.id || ''
   );
   const [mode, setMode] = useState<IngestionMode>('collector');
+  const [engine, setEngine] = useState<'local' | 'gemini'>(
+    hasGeminiKey ? 'gemini' : 'local'
+  );
   const [postContext, setPostContext] = useState('');
   const [postUrl, setPostUrl] = useState('');
   const [rawText, setRawText] = useState('');
@@ -339,6 +354,7 @@ export const ExtractStudio: React.FC<ExtractStudioProps> = ({
     duplicatesSkipped: number;
     groupId: string;
     notice?: string;
+    engineUsed?: 'local' | 'gemini';
   } | null>(null);
 
   const activeGroupId =
@@ -443,6 +459,7 @@ export const ExtractStudio: React.FC<ExtractStudioProps> = ({
                 postContext,
                 postUrl,
                 sourceMethod: 'file_import',
+                engine,
                 ...(uploadedPayload ?? {}),
               }
             : {
@@ -451,6 +468,7 @@ export const ExtractStudio: React.FC<ExtractStudioProps> = ({
                 postUrl,
                 rawText: activeRawText,
                 sourceMethod: 'pasted_thread',
+                engine,
               };
 
         if (mode === 'collector' && !collectorText.trim()) {
@@ -474,6 +492,7 @@ export const ExtractStudio: React.FC<ExtractStudioProps> = ({
           addedLeads?: LeadRecord[];
           batch?: ExtractionBatch;
           duplicatesSkipped?: number;
+          engineUsed?: 'local' | 'gemini';
           error?: string;
         };
         if (!res.ok) {
@@ -491,6 +510,7 @@ export const ExtractStudio: React.FC<ExtractStudioProps> = ({
           addedCount: added.length,
           duplicatesSkipped: data.duplicatesSkipped ?? 0,
           groupId: activeGroup.id,
+          engineUsed: data.engineUsed,
         });
       }
     } catch (err) {
@@ -834,9 +854,37 @@ export const ExtractStudio: React.FC<ExtractStudioProps> = ({
           )}
 
           <div className="flex flex-wrap items-center justify-between gap-4 border-t border-slate-200 pt-4">
-            <span className="text-xs text-slate-500">
-              Detects Egyptian phones (010/011/012/015), El Shorouk compounds, budgets, and broker spam automatically.
-            </span>
+            <div className="flex flex-wrap items-center gap-3">
+              {mode !== 'graph_api' && (
+                <div className="flex items-center gap-1 rounded-lg bg-slate-100 p-1">
+                  <button
+                    type="button"
+                    onClick={() => setEngine('local')}
+                    className={`rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                      engine === 'local'
+                        ? 'bg-white text-[#0F766E] shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    Free Local Parser (No API Key)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setEngine('gemini')}
+                    className={`rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                      engine === 'gemini'
+                        ? 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    Gemini AI {hasGeminiKey ? '(Ready)' : '(Needs Key)'}
+                  </button>
+                </div>
+              )}
+              <span className="text-xs text-slate-500">
+                Detects Egyptian phones (010/011/012/015), El Shorouk compounds, budgets, and broker spam.
+              </span>
+            </div>
             <button
               type="submit"
               disabled={isExtracting || !activeGroup}
@@ -865,7 +913,13 @@ export const ExtractStudio: React.FC<ExtractStudioProps> = ({
                   ? lastResult.notice
                   : `Saved ${lastResult.addedCount} new records from ${
                       lastResult.batch?.commentsProcessed ?? 0
-                    } scanned comments (${lastResult.duplicatesSkipped} duplicates skipped).`}
+                    } scanned comments (${lastResult.duplicatesSkipped} duplicates skipped)${
+                      lastResult.engineUsed === 'local'
+                        ? ' using Free Local Shorouk Parser.'
+                        : lastResult.engineUsed === 'gemini'
+                          ? ' using Gemini AI.'
+                          : '.'
+                    }`}
               </p>
             </div>
             <button

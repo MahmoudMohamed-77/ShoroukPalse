@@ -12,6 +12,7 @@ import type {
 import { cleanFacebookPostOrCommentUrl } from '../lib/messenger.ts';
 import {
   extractEgyptianPhones,
+  isRealEstateRelevant,
   sanitizeHttpUrl,
   SHOROUK_DISTRICTS,
 } from './shoroukKnowledge.ts';
@@ -242,7 +243,8 @@ Rules:
 4. Normalize budgets expressed in Egyptian slang ("5 مليون", "5M", "نص مليون مقدم", "تمويل عقاري", "15 الف ايجار") into clear budgetText and numeric EGP fields when stated.
 5. Ignore pure Facebook UI chrome words like "Like", "Reply", "See more", "Top fan", "أعجبني", "رد", "عرض المزيد" when parsing pasted threads—attach each comment cleanly to its author.
 6. Skip empty or purely emoji-only noise unless it's a comment on a listing asking for details ("بكم", "التفاصيل", "مهتم", "؟"). If someone just writes "التفاصيل" or "بكام" on a specific postContext, use the postContext to infer the compound, propertyType, and temperature="Warm" or "Cold".
-7. Write suggestedReply in warm, professional Egyptian Arabic suitable for replying on Facebook or WhatsApp (concise, 1-2 sentences, no fake promises).`;
+7. Write suggestedReply in warm, professional Egyptian Arabic suitable for replying on Facebook or WhatsApp (concise, 1-2 sentences, no fake promises).
+8. STRICT REAL ESTATE FILTER: ONLY extract posts, ads, and comments that are genuinely about real estate (apartments, villas, duplexes, land, commercial/medical units, rentals, compounds, El Shorouk/Cairo properties, or inquiries on a real-estate post). COMPLETELY OMIT unrelated Sponsored ads or off-topic posts (e.g., software/SaaS ads like ElevenLabs, home appliances/Black Friday retail like Raneen, cars, phones, jobs, courses, food).`;
 
 function isQuotaError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err);
@@ -425,7 +427,7 @@ ${inputPayload}`;
 
   const normalizedLeads: LeadRecord[] = extractedList
     .filter((item) => typeof item.rawComment === 'string' && item.rawComment.trim().length > 0)
-    .map((item, idx) => {
+    .map((item, idx): LeadRecord => {
       const commentText = item.rawComment!.trim();
       const regexPhones = extractEgyptianPhones(commentText);
       const aiPhones = Array.isArray(item.phoneNumbers)
@@ -532,7 +534,14 @@ ${inputPayload}`;
         sourceMethod: params.sourceMethod,
         extractedAt: now,
       };
-    });
+    })
+    .filter((lead) =>
+      isRealEstateRelevant({
+        authorName: lead.authorName,
+        text: lead.rawComment,
+        postContext: lead.postContext,
+      })
+    );
 
   const commentsProcessed = Math.max(
     structuredComments.length,

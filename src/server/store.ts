@@ -36,9 +36,9 @@ function normalizeGroup(group: FacebookGroup): FacebookGroup {
     autoSyncEnabled: Boolean(group.autoSyncEnabled),
     syncIntervalMinutes:
       typeof group.syncIntervalMinutes === 'number' &&
-      group.syncIntervalMinutes >= 5
+      group.syncIntervalMinutes >= 1
         ? group.syncIntervalMinutes
-        : 30,
+        : 1,
     todayOnly: Boolean(group.todayOnly),
     lastAutoSyncStatus: group.lastAutoSyncStatus ?? 'idle',
     lastAutoSyncMessage: group.lastAutoSyncMessage ?? '',
@@ -241,7 +241,7 @@ export async function updateGroupAutomation(
             : g.autoSyncEnabled,
         syncIntervalMinutes:
           typeof patch.syncIntervalMinutes === 'number'
-            ? Math.min(Math.max(patch.syncIntervalMinutes, 5), 1440)
+            ? Math.min(Math.max(patch.syncIntervalMinutes, 1), 1440)
             : g.syncIntervalMinutes,
         todayOnly:
           typeof patch.todayOnly === 'boolean'

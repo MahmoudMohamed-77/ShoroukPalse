@@ -3,6 +3,7 @@ import type {
   AutomationStatus,
   CommentInputItem,
   ExtractionBatch,
+  ExtractionEngine,
   FacebookGroup,
   LeadRecord,
   SourceMethod,
@@ -13,6 +14,7 @@ import {
   extractFacebookPageMetadata,
 } from './facebookHtmlParser.ts';
 import { extractLeadsFromInput } from './geminiExtractor.ts';
+import { extractLeadsLocally } from './localLeadExtractor.ts';
 import { sanitizeHttpUrl } from './shoroukKnowledge.ts';
 import {
   appendExtractionResults,
@@ -68,8 +70,11 @@ const activeGroupSyncs = new Set<string>();
 let schedulerTimer: ReturnType<typeof setInterval> | null = null;
 
 export function getAutomationStatus(): AutomationStatus {
+  const hasGeminiKey = Boolean(process.env.GEMINI_API_KEY?.trim());
   return {
-    hasGeminiKey: Boolean(process.env.GEMINI_API_KEY?.trim()),
+    hasGeminiKey,
+    hasLocalExtractor: true,
+    defaultEngine: hasGeminiKey ? 'gemini' : 'local',
     hasFacebookCookie: Boolean(process.env.FB_SESSION_COOKIE?.trim()),
     hasApifyToken: Boolean(process.env.APIFY_API_TOKEN?.trim()),
     hasFacebookToken: Boolean(process.env.FB_GRAPH_ACCESS_TOKEN?.trim()),
@@ -105,11 +110,13 @@ export async function processIncomingCommentsBatch(params: {
   group: FacebookGroup;
   comments: CommentInputItem[];
   sourceMethod: SourceMethod;
+  engine?: ExtractionEngine;
 }): Promise<{
   addedLeads: LeadRecord[];
   batch: ExtractionBatch | null;
   unseenCount: number;
   skippedExisting: number;
+  engineUsed?: 'local' | 'gemini';
 }> {
   const datedComments = filterItemsForTodayIfEnabled(
     params.comments,
@@ -148,12 +155,30 @@ export async function processIncomingCommentsBatch(params: {
     };
   }
 
-  const extraction = await extractLeadsFromInput({
-    groupId: params.group.id,
-    groupName: params.group.name,
-    comments: unseen,
-    sourceMethod: params.sourceMethod,
-  });
+  const hasGeminiKey = Boolean(process.env.GEMINI_API_KEY?.trim());
+  const resolvedEngine: 'local' | 'gemini' =
+    params.engine === 'local'
+      ? 'local'
+      : params.engine === 'gemini'
+        ? 'gemini'
+        : hasGeminiKey
+          ? 'gemini'
+          : 'local';
+
+  const extraction =
+    resolvedEngine === 'local'
+      ? extractLeadsLocally({
+          groupId: params.group.id,
+          groupName: params.group.name,
+          comments: unseen,
+          sourceMethod: params.sourceMethod,
+        })
+      : await extractLeadsFromInput({
+          groupId: params.group.id,
+          groupName: params.group.name,
+          comments: unseen,
+          sourceMethod: params.sourceMethod,
+        });
 
   const hotCount = extraction.leads.filter(
     (l) => !l.isBrokerOrSpam && l.temperature === 'Hot'
@@ -165,6 +190,7 @@ export async function processIncomingCommentsBatch(params: {
     groupId: params.group.id,
     groupName: params.group.name,
     sourceMethod: params.sourceMethod,
+    engineUsed: resolvedEngine,
     commentsProcessed: extraction.commentsProcessed,
     leadsFound: extraction.leads.length - brokersCount,
     hotLeadsFound: hotCount,
@@ -191,6 +217,7 @@ export async function processIncomingCommentsBatch(params: {
     batch: persisted.batch,
     unseenCount: unseen.length,
     skippedExisting,
+    engineUsed: resolvedEngine,
   };
 }
 
@@ -641,13 +668,17 @@ export async function getDueAutoSyncGroups(): Promise<FacebookGroup[]> {
   const nowMs = Date.now();
   return store.groups.filter((group) => {
     if (!group.autoSyncEnabled) return false;
-    const intervalMs = Math.max(5, group.syncIntervalMinutes || 30) * 60_000;
+    const intervalMs = Math.max(1, group.syncIntervalMinutes || 1) * 60_000;
+    const dueThresholdMs = Math.max(45_000, intervalMs - 5_000);
     const lastMs = group.lastSyncedAt ? Date.parse(group.lastSyncedAt) : 0;
-    return !lastMs || nowMs - lastMs >= intervalMs;
+    return !lastMs || nowMs - lastMs >= dueThresholdMs;
   });
 }
 
+let isSchedulerTickRunning = false;
+
 async function runDueGroupSyncs(): Promise<void> {
+  if (isSchedulerTickRunning) return;
   const apifyToken = process.env.APIFY_API_TOKEN?.trim();
   const fbToken = process.env.FB_GRAPH_ACCESS_TOKEN?.trim();
   const fbCookie = process.env.FB_SESSION_COOKIE?.trim();
@@ -655,17 +686,32 @@ async function runDueGroupSyncs(): Promise<void> {
     return;
   }
 
-  const dueGroups = await getDueAutoSyncGroups();
-  for (const group of dueGroups) {
-    await syncGroupAutomatically(group.id);
+  isSchedulerTickRunning = true;
+  try {
+    const dueGroups = await getDueAutoSyncGroups();
+    if (dueGroups.length === 0) return;
+
+    const batchSize = 3;
+    for (let i = 0; i < dueGroups.length; i += batchSize) {
+      await Promise.allSettled(
+        dueGroups.slice(i, i + batchSize).map((group) => syncGroupAutomatically(group.id))
+      );
+    }
+  } finally {
+    isSchedulerTickRunning = false;
   }
 }
 
 export function startAutomationScheduler(): void {
   if (schedulerTimer) return;
+  setTimeout(() => {
+    void runDueGroupSyncs().catch((err) => {
+      console.error('Initial automation scheduler tick failed:', err);
+    });
+  }, 5_000);
   schedulerTimer = setInterval(() => {
     void runDueGroupSyncs().catch((err) => {
       console.error('Automation scheduler tick failed:', err);
     });
-  }, 60_000);
+  }, 30_000);
 }

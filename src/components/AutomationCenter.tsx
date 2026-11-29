@@ -216,7 +216,8 @@ function buildUserscript(ingestUrl: string, dueGroupsUrl: string): string {
         };
       }
 
-      if (node.__typename === 'Story' && storyMsg && storyMsg.trim().length >= 12) {
+      const isSponsoredNode = Boolean(node.sponsored_data || node.is_sponsored === true || (node.story && node.story.sponsored_data));
+      if (node.__typename === 'Story' && storyMsg && storyMsg.trim().length >= 12 && !isSponsoredNode) {
         const actor = node.actors && node.actors[0];
         const rawSAuthor = (actor && actor.name) || 'Facebook Member';
         const sAuthor = /^(online status indicator|active|active now|نشط الآن)$/i.test(rawSAuthor.trim()) ? 'Facebook Member' : rawSAuthor.trim();
@@ -384,8 +385,18 @@ function buildUserscript(ingestUrl: string, dueGroupsUrl: string): string {
       const card = msgEl.closest('[aria-posinset], [data-pagelet*="FeedUnit"], [role="feed"] > div, [role="article"]') || (msgEl.parentElement && msgEl.parentElement.parentElement && msgEl.parentElement.parentElement.parentElement);
       if (card) feedCards.add(card);
     }
+    const isSponsoredCard = (card) => {
+      if (!card || !card.querySelector) return false;
+      if (card.querySelector('a[href*="/ads/about"], a[href*="ad_id="], [aria-label="Sponsored"], [aria-label="مُموَّل"], [aria-label="ممول"]')) return true;
+      const headerSpans = card.querySelectorAll('a[role="link"], span');
+      for (const s of Array.from(headerSpans).slice(0, 25)) {
+        const t = (s.textContent || '').replace(/\\s+/g, ' ').trim();
+        if (/^(Sponsored|مُموَّل|ممول)$/i.test(t)) return true;
+      }
+      return false;
+    };
     for (const card of feedCards) {
-      if (card.closest('[role="complementary"]')) continue;
+      if (card.closest('[role="complementary"]') || isSponsoredCard(card)) continue;
       const postUrl = findPostUrl(card);
       const author = pickAuthor(card, '[data-ad-rendering-role="profile_name"] a, [data-ad-rendering-role="profile_name"], h2 a, h3 a, h4 a, strong a, a[role="link"] span');
       const authorName = author.name;
@@ -482,7 +493,7 @@ function buildUserscript(ingestUrl: string, dueGroupsUrl: string): string {
     try {
       const { dueGroups } = await fetchDueAndWatchlist();
 
-      for (const g of dueGroups.slice(0, 3)) {
+      for (const g of dueGroups.slice(0, 10)) {
         if (!g.fbGroupId || String(g.fbGroupId).toLowerCase() === 'profile.php') continue;
         try {
           const allItems = [];
@@ -729,6 +740,32 @@ export const AutomationCenter: React.FC<AutomationCenterProps> = ({
     }
   };
 
+  const handleSetAllEveryMinute = async () => {
+    if (groups.length === 0) return;
+    setSyncNotice(null);
+    try {
+      await Promise.all(
+        groups.map(async (g) => {
+          const res = await fetch(`/api/groups/${g.id}/automation`, {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              autoSyncEnabled: true,
+              syncIntervalMinutes: 1,
+            }),
+          });
+          const data = (await res.json()) as { group?: FacebookGroup };
+          if (res.ok && data.group) {
+            onGroupUpdated(data.group);
+          }
+        })
+      );
+      setSyncNotice('All groups set to Auto-Sync every 1 minute automatically.');
+    } catch (err) {
+      setSyncNotice(err instanceof Error ? err.message : 'Failed to update all groups.');
+    }
+  };
+
   const handleSyncNow = async (group: FacebookGroup) => {
     setSyncingGroupId(group.id);
     setSyncNotice(null);
@@ -783,19 +820,17 @@ export const AutomationCenter: React.FC<AutomationCenterProps> = ({
       <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
         <div className="rounded-xl border border-slate-200 bg-white p-5">
           <div className="text-xs font-medium text-slate-500">
-            AI Lead Extractor (Gemini)
+            Lead Extractor Engine
           </div>
-          <div
-            className={`mt-1.5 text-sm font-semibold ${
-              status?.hasGeminiKey ? 'text-[#0F766E]' : 'text-red-700'
-            }`}
-          >
+          <div className="mt-1.5 text-sm font-semibold text-[#0F766E]">
             {status?.hasGeminiKey
-              ? 'Ready on Server'
-              : 'GEMINI_API_KEY missing in Secrets'}
+              ? 'Gemini AI + Free Local Parser Ready'
+              : 'Free Local Parser Active ($0 / No Key)'}
           </div>
           <p className="mt-1 text-xs text-slate-500">
-            Automatically parses Arabic, Franco-Arabic, budgets, phones, and broker spam.
+            {status?.hasGeminiKey
+              ? 'Parses Arabic, Franco-Arabic, budgets, phones, and broker spam via Gemini AI or unlimited local rules.'
+              : 'Built-in El Shorouk Arabic/Franco-Arabic parser runs 100% free with zero API keys or limits (Gemini AI is optional in Secrets).'}
           </p>
         </div>
 
@@ -845,13 +880,24 @@ export const AutomationCenter: React.FC<AutomationCenterProps> = ({
               Background scheduler polls enabled groups automatically and deduplicates previously scanned comments.
             </p>
           </div>
-          <button
-            type="button"
-            onClick={onOpenAddGroup}
-            className="rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 whitespace-nowrap shrink-0"
-          >
-            Add Group
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            {groups.length > 0 && (
+              <button
+                type="button"
+                onClick={() => void handleSetAllEveryMinute()}
+                className="rounded-lg border border-[#0F766E] bg-[#0F766E]/10 px-3.5 py-2 text-xs font-medium text-[#0F766E] transition-colors hover:bg-[#0F766E]/15 whitespace-nowrap shrink-0"
+              >
+                Auto-Sync All Every 1 min
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onOpenAddGroup}
+              className="rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 whitespace-nowrap shrink-0"
+            >
+              Add Group
+            </button>
+          </div>
         </div>
 
         {syncNotice && (
@@ -938,6 +984,7 @@ export const AutomationCenter: React.FC<AutomationCenterProps> = ({
                           }
                           className="rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs text-slate-700 focus:border-[#0F766E] focus:outline-none"
                         >
+                          <option value={1}>Every 1 min</option>
                           <option value={15}>Every 15 min</option>
                           <option value={30}>Every 30 min</option>
                           <option value={60}>Every 1 hour</option>

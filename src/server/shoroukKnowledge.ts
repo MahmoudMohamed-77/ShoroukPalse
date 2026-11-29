@@ -185,3 +185,152 @@ export function sanitizeHttpUrl(raw?: string): string {
     return '';
   }
 }
+
+const GENERIC_POST_CONTEXT_RE =
+  /^(?:group post|facebook page ad|facebook ad library \(active ad\)|mixed el shorouk real estate posts, ads, and comments)?$/i;
+
+const REAL_ESTATE_SIGNAL_RE = new RegExp(
+  [
+    // Arabic property & real estate terms
+    'شقة',
+    'شقه',
+    'شقق',
+    'فيلا',
+    'فيلات',
+    'تاون\\s*هاوس',
+    'توين\\s*هاوس',
+    'ستاند\\s*الون',
+    'دوبلكس',
+    'بنتهاوس',
+    'روف',
+    'ستوديو',
+    'استوديو',
+    'عيادة',
+    'عياده',
+    '(?:^|\\s)محل(?:\\s|$|ات)',
+    'مكتب\\s*(?:إداري|اداري)',
+    'وحدة\\s*(?:إدارية|ادارية|تجارية|سكنية|طبية)',
+    'عقار(?:ات)?',
+    'كمبوند',
+    'كومبوند',
+    'تشطيب',
+    'سوبر\\s*لوكس',
+    'نصف\\s*تشطيب',
+    'على\\s*المحارة',
+    'استلام\\s*فوري',
+    'تمويل\\s*عقاري',
+    'وديعة\\s*صيانة',
+    'للايجار',
+    'للإيجار',
+    'ايجار\\s*جديد',
+    'قانون\\s*جديد',
+    'مفروش(?:ة)?',
+    'دور\\s*(?:أرضي|ارضي|متكرر|أول|اول|تاني|ثاني|تالت|ثالث|رابع|خامس)',
+    '(?:\\d+|3|4|ثلاث|اربع)\\s*غرف',
+    'غرفتين',
+    'ريسبشن',
+    'متر\\s*مربع',
+    'سعر\\s*المتر',
+    'بكام\\s*المتر',
+    '\\d+\\s*متر',
+    'قطعة\\s*أرض',
+    'أرض\\s*(?:للبيع|سكنية|تجارية|بناء)',
+    'من\\s*المالك',
+    'بدون\\s*وسطاء',
+    'للتسويق\\s*العقاري',
+    'العقارية',
+    'معاينة',
+    'الشروق',
+    'البروج',
+    'سوديك',
+    'الباتيو',
+    'جراندا',
+    'كليوباترا\\s*بالاس',
+    'معادي\\s*فيو',
+    'ميريدا',
+    'ديفينا',
+    'دار\\s*مصر',
+    'سكن\\s*مصر',
+    'إسكان\\s*الشباب',
+    'اسكان\\s*الشباب',
+    'غرب\\s*الشروق',
+    'منطقة\\s*النادي',
+    'الجامعة\\s*البريطانية',
+    'الحي\\s*(?:الأول|الاول|الثاني|التاني|الثالث|التالت|الرابع|الخامس|السادس|السابع|الثامن|التامن|التاسع)',
+    // English / Franco-Arabic real estate terms
+    '\\b(?:apartment|flat|villa|townhouse|twin\\s*house|duplex|penthouse|real\\s*estate|property|properties|compound|sqm|m2|m²|sha2a|shaka|burouj|borouj|sodic|patio|granda|maadi\\s*view|dar\\s*misr|sakan\\s*misr|shorouk|tamweel|bue)\\b',
+  ].join('|'),
+  'i'
+);
+
+const NON_REAL_ESTATE_NOISE_RE = new RegExp(
+  [
+    // Home appliances & retail promotions (e.g. Raneen, Black Friday)
+    'أجهزة\\s*(?:بيتك|منزلية|كهربائية)',
+    'أجهزتك',
+    'فروع_رنين',
+    '\\bرنين\\b',
+    'الجمعة_البيضاء',
+    'الجمعة\\s*البيضاء',
+    'بلاك\\s*فرايدي',
+    '\\bblack\\s*friday\\b',
+    'غسالة|ثلاجة|بوتاجاز|ديب\\s*فريزر|شاشة\\s*سمارت|ميكروويف|مكنسة',
+    'تطبق\\s*الشروط\\s*والأحكام',
+    // Software / SaaS / AI / Tech ads (e.g. ElevenLabs)
+    'usage-based\\s*pricing',
+    '\\$\\s*\\d+(?:\\.\\d+)?\\s*\\/\\s*min',
+    'build\\s*first,?\\s*pay\\s*only',
+    'elevenlabs',
+    '\\b(?:saas|api\\s*key|text-to-speech|voice\\s*ai|llm|sdk)\\b',
+    // Automotive, electronics, jobs, courses
+    'موبايل\\s*(?:ايفون|سامسونج|شاومي)',
+    'سيارة\\s*للبيع|عربية\\s*للبيع',
+    'وظيفة\\s*شاغرة|مطلوب\\s*موظفين|فرصة\\s*عمل',
+  ].join('|'),
+  'i'
+);
+
+const SHORT_INQUIRY_RE =
+  /تفاصيل|بكام|بكم|السعر|مهتم|tafasel|bkam|price|details|01[0125]\d{8}/i;
+
+/**
+ * Returns true only when the post, ad, or comment is genuinely related to real estate.
+ * Filters out unrelated Sponsored ads (SaaS/tech, retail/appliances, etc.).
+ */
+export function isRealEstateRelevant(params: {
+  authorName?: string;
+  text: string;
+  postContext?: string;
+}): boolean {
+  const text = normalizeArabicDigits(params.text || '').trim();
+  const author = normalizeArabicDigits(params.authorName || '').trim();
+  const rawCtx = normalizeArabicDigits(params.postContext || '').trim();
+  const meaningfulCtx = GENERIC_POST_CONTEXT_RE.test(rawCtx) ? '' : rawCtx;
+
+  const combinedSelf = `${author} ${text}`;
+
+  // Reject clear retail/tech/unrelated ads unless they explicitly talk about real estate
+  if (
+    NON_REAL_ESTATE_NOISE_RE.test(combinedSelf) &&
+    !REAL_ESTATE_SIGNAL_RE.test(combinedSelf)
+  ) {
+    return false;
+  }
+
+  // Strong real estate signal in the text/author itself
+  if (REAL_ESTATE_SIGNAL_RE.test(combinedSelf)) {
+    return true;
+  }
+
+  // Short inquiry comment (e.g. "بكام؟", "التفاصيل", phone) on a real-estate postContext
+  if (
+    meaningfulCtx &&
+    REAL_ESTATE_SIGNAL_RE.test(meaningfulCtx) &&
+    SHORT_INQUIRY_RE.test(text)
+  ) {
+    return true;
+  }
+
+  return false;
+}
+

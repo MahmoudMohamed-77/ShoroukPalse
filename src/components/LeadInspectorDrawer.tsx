@@ -14,8 +14,8 @@ import {
   buildFacebookPeopleSearchUrl,
   buildMessengerTemplate,
   buildPreparedMessengerUrl,
+  buildWhatsAppReadyLink,
   buildWhatsAppTemplate,
-  buildWhatsAppUrl,
   cleanFacebookPostOrCommentUrl,
   resolveFacebookLinks,
 } from '../lib/messenger';
@@ -59,8 +59,10 @@ export const LeadInspectorDrawer: React.FC<LeadInspectorDrawerProps> = ({
   const [profileUrlInput, setProfileUrlInput] = useState('');
   const [whatsappMessage, setWhatsappMessage] = useState('');
   const [messengerMessage, setMessengerMessage] = useState('');
+  const [messageTab, setMessageTab] = useState<'whatsapp' | 'messenger'>('whatsapp');
   const [saving, setSaving] = useState(false);
   const [copiedReply, setCopiedReply] = useState(false);
+  const [copiedWaLink, setCopiedWaLink] = useState(false);
   const [messengerCopiedNotice, setMessengerCopiedNotice] = useState(false);
 
   useEffect(() => {
@@ -71,7 +73,9 @@ export const LeadInspectorDrawer: React.FC<LeadInspectorDrawerProps> = ({
       setProfileUrlInput(lead.authorProfileUrl || '');
       setWhatsappMessage(buildWhatsAppTemplate(lead));
       setMessengerMessage(buildMessengerTemplate(lead));
+      setMessageTab(lead.phoneNumbers.length > 0 ? 'whatsapp' : 'whatsapp');
       setCopiedReply(false);
+      setCopiedWaLink(false);
       setMessengerCopiedNotice(false);
     }
   }, [lead]);
@@ -82,10 +86,21 @@ export const LeadInspectorDrawer: React.FC<LeadInspectorDrawerProps> = ({
 
   const handleCopyReply = async () => {
     try {
-      const textToCopy = hasPhone ? whatsappMessage : messengerMessage;
+      const textToCopy =
+        messageTab === 'whatsapp' ? whatsappMessage : messengerMessage;
       await navigator.clipboard.writeText(textToCopy);
       setCopiedReply(true);
       setTimeout(() => setCopiedReply(false), 1800);
+    } catch {
+      // Clipboard may be blocked in restricted contexts
+    }
+  };
+
+  const handleCopyWaReadyLink = async (readyUrl: string) => {
+    try {
+      await navigator.clipboard.writeText(readyUrl);
+      setCopiedWaLink(true);
+      setTimeout(() => setCopiedWaLink(false), 2000);
     } catch {
       // Clipboard may be blocked in restricted contexts
     }
@@ -127,7 +142,10 @@ export const LeadInspectorDrawer: React.FC<LeadInspectorDrawerProps> = ({
       : 'Open Facebook Group';
 
   const primaryPhone = lead.phoneNumbers[0] || '';
-  const whatsappUrl = buildWhatsAppUrl(primaryPhone, whatsappMessage);
+  const whatsappReadyUrl = buildWhatsAppReadyLink(
+    primaryPhone,
+    whatsappMessage
+  );
 
   const messengerUrl = buildPreparedMessengerUrl(
     lead.authorProfileUrl,
@@ -200,80 +218,92 @@ export const LeadInspectorDrawer: React.FC<LeadInspectorDrawerProps> = ({
           </div>
 
           {/* Direct Contact Actions */}
-          {hasPhone ? (
-            <div className="flex flex-wrap items-center gap-2.5 border-y border-slate-200 py-4">
-              {lead.phoneNumbers.map((phone) => (
+          <div className="space-y-2.5 border-y border-slate-200 py-4">
+            <div className="flex flex-wrap items-center gap-2.5">
+              {hasPhone &&
+                lead.phoneNumbers.map((phone) => (
+                  <a
+                    key={phone}
+                    href={`tel:${phone}`}
+                    className="font-mono-tabular inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-800 transition-colors hover:bg-slate-50 whitespace-nowrap shrink-0"
+                  >
+                    <Phone className="h-3.5 w-3.5 text-[#0F766E]" />
+                    {phone}
+                  </a>
+                ))}
+              <a
+                href={whatsappReadyUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F766E] px-3.5 py-2 text-xs font-medium text-white transition-colors hover:bg-[#0D655E] whitespace-nowrap shrink-0"
+              >
+                <MessageCircle className="h-3.5 w-3.5" />
+                {hasPhone ? 'Message on WhatsApp' : 'Open WhatsApp Ready Link'}
+              </a>
+              <button
+                type="button"
+                onClick={() => void handleCopyWaReadyLink(whatsappReadyUrl)}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 whitespace-nowrap shrink-0"
+              >
+                {copiedWaLink ? (
+                  <>
+                    <Check className="h-3.5 w-3.5 text-[#0F766E]" />
+                    WhatsApp Link Copied
+                  </>
+                ) : (
+                  <>
+                    <Copy className="h-3.5 w-3.5 text-[#0F766E]" />
+                    Copy WhatsApp Link
+                  </>
+                )}
+              </button>
+              {messengerUrl ? (
                 <a
-                  key={phone}
-                  href={`tel:${phone}`}
-                  className="font-mono-tabular inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-800 transition-colors hover:bg-slate-50 whitespace-nowrap shrink-0"
-                >
-                  <Phone className="h-3.5 w-3.5 text-[#0F766E]" />
-                  {phone}
-                </a>
-              ))}
-              {whatsappUrl && (
-                <a
-                  href={whatsappUrl}
+                  href={messengerUrl}
                   target="_blank"
                   rel="noopener noreferrer"
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F766E] px-3.5 py-2 text-xs font-medium text-white transition-colors hover:bg-[#0D655E] whitespace-nowrap shrink-0"
+                  onClick={() => void handleCopyForMessenger()}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-800 transition-colors hover:bg-slate-50 whitespace-nowrap shrink-0"
                 >
-                  <MessageCircle className="h-3.5 w-3.5" />
-                  Message on WhatsApp
+                  <MessageSquare className="h-3.5 w-3.5 text-[#0F766E]" />
+                  Message on Messenger
                 </a>
-              )}
-            </div>
-          ) : (
-            <div className="space-y-2 border-y border-slate-200 py-4">
-              <div className="flex flex-wrap items-center gap-2.5">
-                {messengerUrl ? (
+              ) : (
+                !hasPhone &&
+                verificationUrl && (
                   <a
-                    href={messengerUrl}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    onClick={() => void handleCopyForMessenger()}
-                    className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F766E] px-3.5 py-2 text-xs font-medium text-white transition-colors hover:bg-[#0D655E] whitespace-nowrap shrink-0"
-                  >
-                    <MessageSquare className="h-3.5 w-3.5" />
-                    Message on Messenger
-                  </a>
-                ) : (
-                  verificationUrl && (
-                    <a
-                      href={verificationUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      onClick={() => void handleCopyForMessenger()}
-                      className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F766E] px-3.5 py-2 text-xs font-medium text-white transition-colors hover:bg-[#0D655E] whitespace-nowrap shrink-0"
-                    >
-                      <MessageSquare className="h-3.5 w-3.5" />
-                      Copy Message & Open Comment to DM
-                    </a>
-                  )
-                )}
-                {peopleSearchUrl && !messengerUrl && (
-                  <a
-                    href={peopleSearchUrl}
+                    href={verificationUrl}
                     target="_blank"
                     rel="noopener noreferrer"
                     onClick={() => void handleCopyForMessenger()}
                     className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-800 transition-colors hover:bg-slate-50 whitespace-nowrap shrink-0"
                   >
-                    <Search className="h-3.5 w-3.5 text-[#0F766E]" />
-                    Find on Facebook
+                    <MessageSquare className="h-3.5 w-3.5 text-[#0F766E]" />
+                    Copy &amp; Open Comment to DM
                   </a>
-                )}
-              </div>
-              <p className="text-[11px] text-slate-500">
-                {messengerCopiedNotice
-                  ? 'Contract prep message copied to clipboard—press Ctrl+V inside Messenger.'
-                  : messengerUrl
-                    ? 'Clicking Message on Messenger copies your contract prep message and opens their direct m.me chat.'
-                    : 'No phone number listed—click above to copy the message and open their comment/profile, or paste their profile link below to generate a direct m.me link.'}
-              </p>
+                )
+              )}
+              {peopleSearchUrl && !messengerUrl && !hasPhone && (
+                <a
+                  href={peopleSearchUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  onClick={() => void handleCopyForMessenger()}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-800 transition-colors hover:bg-slate-50 whitespace-nowrap shrink-0"
+                >
+                  <Search className="h-3.5 w-3.5 text-[#0F766E]" />
+                  Find on Facebook
+                </a>
+              )}
             </div>
-          )}
+            <p className="text-[11px] text-slate-500">
+              {messengerCopiedNotice
+                ? 'Messenger message copied to clipboard—press Ctrl+V inside Messenger.'
+                : hasPhone
+                  ? 'WhatsApp Ready Link pre-fills the Arabic outreach message directly for this client.'
+                  : 'No phone number listed—use WhatsApp Ready Link to send/forward via WhatsApp, or use Messenger / Facebook comment DM.'}
+            </p>
+          </div>
 
           {/* Extracted Real Estate Parameters */}
           <div className="grid grid-cols-2 gap-x-6 gap-y-4 rounded-xl border border-slate-200 bg-slate-50/70 p-4 text-sm">
@@ -381,17 +411,42 @@ export const LeadInspectorDrawer: React.FC<LeadInspectorDrawerProps> = ({
 
           {/* Pre-Filled WhatsApp / Messenger Follow-up */}
           <div>
-            <div className="mb-1.5 flex items-center justify-between">
-              <span className="text-xs font-medium text-slate-600">
-                {hasPhone
-                  ? 'Pre-filled WhatsApp Message Template'
-                  : 'Pre-filled Messenger / Contract Prep Template'}
-              </span>
+            <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+              <div className="inline-flex rounded-lg bg-slate-100 p-0.5 text-xs">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMessageTab('whatsapp');
+                    setCopiedReply(false);
+                  }}
+                  className={`rounded-md px-2.5 py-1 font-medium transition-colors ${
+                    messageTab === 'whatsapp'
+                      ? 'bg-white text-slate-900 shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  WhatsApp Message
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMessageTab('messenger');
+                    setCopiedReply(false);
+                  }}
+                  className={`rounded-md px-2.5 py-1 font-medium transition-colors ${
+                    messageTab === 'messenger'
+                      ? 'bg-white text-slate-900 shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  Messenger Message
+                </button>
+              </div>
               <div className="flex items-center gap-3">
                 <button
                   type="button"
                   onClick={() =>
-                    hasPhone
+                    messageTab === 'whatsapp'
                       ? setWhatsappMessage(buildWhatsAppTemplate(lead))
                       : setMessengerMessage(buildMessengerTemplate(lead))
                   }
@@ -422,18 +477,33 @@ export const LeadInspectorDrawer: React.FC<LeadInspectorDrawerProps> = ({
               rows={4}
               dir="auto"
               aria-label={
-                hasPhone
+                messageTab === 'whatsapp'
                   ? 'Pre-filled WhatsApp message template'
                   : 'Pre-filled Messenger message template'
               }
-              value={hasPhone ? whatsappMessage : messengerMessage}
+              value={messageTab === 'whatsapp' ? whatsappMessage : messengerMessage}
               onChange={(e) =>
-                hasPhone
+                messageTab === 'whatsapp'
                   ? setWhatsappMessage(e.target.value)
                   : setMessengerMessage(e.target.value)
               }
               className="w-full rounded-xl border border-slate-200 bg-slate-50 p-3.5 text-sm leading-relaxed text-slate-800 focus:border-[#0F766E] focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#0F766E]/20"
             />
+            {messageTab === 'whatsapp' && (
+              <div className="mt-2 flex items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-[11px] text-slate-600">
+                <span className="truncate font-mono-tabular">
+                  {whatsappReadyUrl}
+                </span>
+                <a
+                  href={whatsappReadyUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="shrink-0 font-semibold text-[#0F766E] hover:underline"
+                >
+                  Open Link
+                </a>
+              </div>
+            )}
           </div>
 
           {/* Editable Notes & Contact Overrides */}

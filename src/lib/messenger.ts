@@ -167,7 +167,11 @@ export type OutreachTemplateInput = Pick<
   | 'propertyType'
   | 'budgetText'
   | 'suggestedReply'
->;
+> & {
+  intent?: LeadRecord['intent'];
+  areaSqm?: string;
+  paymentPreference?: LeadRecord['paymentPreference'];
+};
 
 export function buildWhatsAppTemplate(lead: OutreachTemplateInput): string {
   const namePart = cleanDisplayAuthor(lead.authorName);
@@ -179,15 +183,29 @@ export function buildWhatsAppTemplate(lead: OutreachTemplateInput): string {
     lead.propertyType && lead.propertyType !== 'Unspecified'
       ? ` (${lead.propertyType})`
       : '';
+  const areaPart =
+    lead.areaSqm && lead.areaSqm !== 'Not stated' ? ` بمساحة ${lead.areaSqm}` : '';
   const budgetPart =
     lead.budgetText && lead.budgetText !== 'Not stated'
       ? ` بميزانية ${lead.budgetText}`
       : '';
 
-  const intro = `أهلاً بحضرتك${namePart}، بخصوص تعليق حضرتك على جروب "${lead.groupName}" عن وحدة${propertyPart}${districtPart}${budgetPart}.`;
-  const followUp =
-    lead.suggestedReply?.trim() ||
-    'متاح لدينا خيارات مناسبة حالياً، هل يناسب حضرتك إرسال التفاصيل والصور وتحديد موعد للمعاينة؟';
+  const isRenter = lead.intent === 'Renter';
+  const isSeller = lead.intent === 'Seller / Owner';
+
+  const intro = isRenter
+    ? `أهلاً بحضرتك${namePart}، بخصوص طلب الإيجار على جروب "${lead.groupName}" لوحدة${propertyPart}${areaPart}${districtPart}${budgetPart}.`
+    : isSeller
+      ? `أهلاً بحضرتك${namePart}، بخصوص الوحدة المعروضة على جروب "${lead.groupName}"${propertyPart}${areaPart}${districtPart}${budgetPart}.`
+      : `أهلاً بحضرتك${namePart}، بخصوص استفسار حضرتك على جروب "${lead.groupName}" عن وحدة${propertyPart}${areaPart}${districtPart}${budgetPart}.`;
+
+  const defaultFollowUp = isRenter
+    ? 'متاح لدينا شقق ووحدات إيجار جديدة ومفروشة جاهزة للمعاينة فوراً في مدينة الشروق. تحب نبعت لحضرتك الصور والتفاصيل وموعد المعاينة؟'
+    : isSeller
+      ? 'عندنا عملاء جادين جاهزين للمعاينة في مدينة الشروق. ممكن تأكيد السعر النهائي ومواعيد المعاينة المناسبة لحضرتك؟'
+      : 'متاح لدينا خيارات مناسبة حالياً، هل يناسب حضرتك إرسال التفاصيل والصور وتحديد موعد للمعاينة؟';
+
+  const followUp = lead.suggestedReply?.trim() || defaultFollowUp;
 
   return `${intro}\n\n${followUp}`;
 }
@@ -207,9 +225,13 @@ export function buildMessengerTemplate(lead: OutreachTemplateInput): string {
       ? ` بميزانية ${lead.budgetText}`
       : '';
 
-  const intro = `أهلاً بحضرتك${namePart}، بخصوص استفسار حضرتك على جروب "${lead.groupName}" عن وحدة${propertyPart}${districtPart}${budgetPart}.`;
-  const contractPrep =
-    'ممكن تبعتلنا رقم الواتساب أو أنسب وقت للتواصل لتجهيز التفاصيل الكاملة والمعاينة وخطوات التعاقد؟';
+  const isRenter = lead.intent === 'Renter';
+  const intro = isRenter
+    ? `أهلاً بحضرتك${namePart}، بخصوص طلب الإيجار على جروب "${lead.groupName}" لوحدة${propertyPart}${districtPart}${budgetPart}.`
+    : `أهلاً بحضرتك${namePart}، بخصوص استفسار حضرتك على جروب "${lead.groupName}" عن وحدة${propertyPart}${districtPart}${budgetPart}.`;
+  const contractPrep = isRenter
+    ? 'ممكن تبعتلنا رقم الواتساب أو أنسب وقت للتواصل لإرسال صور الوحدات المتاحة وتحديد موعد المعاينة؟'
+    : 'ممكن تبعتلنا رقم الواتساب أو أنسب وقت للتواصل لتجهيز التفاصيل الكاملة والمعاينة وخطوات التعاقد؟';
 
   return `${intro}\n\n${lead.suggestedReply?.trim() || ''}\n${contractPrep}`.trim();
 }
@@ -233,6 +255,16 @@ export function buildWhatsAppUrl(
   return msg
     ? `https://wa.me/${normalized}?text=${encodeURIComponent(msg)}`
     : `https://wa.me/${normalized}`;
+}
+
+export function buildWhatsAppReadyLink(
+  rawPhone?: string,
+  preparedMessage?: string
+): string {
+  const direct = buildWhatsAppUrl(rawPhone, preparedMessage);
+  if (direct) return direct;
+  const msg = (preparedMessage ?? '').trim();
+  return msg ? `https://wa.me/?text=${encodeURIComponent(msg)}` : 'https://wa.me/';
 }
 
 const FB_NOISE_QUERY_PARAMS = new Set([

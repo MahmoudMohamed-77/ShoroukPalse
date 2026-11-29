@@ -3,6 +3,7 @@ import {
   BarChart3,
   Download,
   ExternalLink,
+  FileSpreadsheet,
   FolderKanban,
   Menu,
   MessageSquare,
@@ -17,9 +18,15 @@ import {
 import { AddGroupModal } from './components/AddGroupModal';
 import { AutomationCenter } from './components/AutomationCenter';
 import { ExtractStudio } from './components/ExtractStudio';
+import { GoogleSheetsExportModal } from './components/GoogleSheetsExportModal';
 import { GroupsDirectory } from './components/GroupsDirectory';
 import { LeadInspectorDrawer } from './components/LeadInspectorDrawer';
 import { MarketInsights } from './components/MarketInsights';
+import {
+  filterLeads,
+  SEGMENT_LABELS,
+  type SegmentFilter,
+} from './lib/leadFilters';
 import {
   buildMessengerTemplate,
   buildPreparedMessengerUrl,
@@ -35,7 +42,6 @@ import type {
 } from './types/lead';
 
 type ActiveSection = 'pipeline' | 'automation' | 'extract' | 'groups' | 'insights';
-type SegmentFilter = 'qualified' | 'page_ads' | 'hot' | 'phones' | 'new' | 'brokers';
 
 const SECTION_LABELS: Record<ActiveSection, string> = {
   pipeline: 'Lead Pipeline',
@@ -58,6 +64,7 @@ export default function App() {
   const [loadError, setLoadError] = useState<string | null>(null);
 
   const [addGroupOpen, setAddGroupOpen] = useState(false);
+  const [googleSheetsOpen, setGoogleSheetsOpen] = useState(false);
   const [extractTargetGroupId, setExtractTargetGroupId] = useState<string>('');
   const [selectedLeadId, setSelectedLeadId] = useState<string | null>(null);
 
@@ -67,9 +74,11 @@ export default function App() {
   const [segmentFilter, setSegmentFilter] = useState<SegmentFilter>('qualified');
   const [todayOnlyFilter, setTodayOnlyFilter] = useState(false);
 
-  const fetchWorkspace = useCallback(async () => {
-    setLoading(true);
-    setLoadError(null);
+  const fetchWorkspace = useCallback(async (silent = false) => {
+    if (!silent) {
+      setLoading(true);
+      setLoadError(null);
+    }
     try {
       const [wsRes, autoRes] = await Promise.all([
         fetch('/api/workspace'),
@@ -87,21 +96,51 @@ export default function App() {
         setAutomationStatus(autoData);
       }
     } catch (err) {
-      setLoadError(
-        err instanceof Error ? err.message : 'Unable to reach server.'
-      );
+      if (!silent) {
+        setLoadError(
+          err instanceof Error ? err.message : 'Unable to reach server.'
+        );
+      }
     } finally {
-      setLoading(false);
+      if (!silent) {
+        setLoading(false);
+      }
     }
   }, []);
 
   useEffect(() => {
     void fetchWorkspace();
+    const timer = setInterval(() => {
+      void fetchWorkspace(true);
+    }, 30_000);
+    return () => clearInterval(timer);
   }, [fetchWorkspace]);
 
   useEffect(() => {
-    if (loading || leads.length === 0) return;
     const params = new URLSearchParams(window.location.search);
+    const shouldOpenSheets = params.get('openSheetsExport') === '1';
+    if (shouldOpenSheets) {
+      const seg = params.get('segment') as SegmentFilter | null;
+      if (seg && seg in SEGMENT_LABELS) {
+        setSegmentFilter(seg);
+      }
+      const grp = params.get('groupId');
+      if (grp) setGroupFilter(grp);
+      if (params.get('todayOnly') === 'true') setTodayOnlyFilter(true);
+      const q = params.get('q');
+      if (q) setSearchQuery(q);
+      setSection('pipeline');
+      setGoogleSheetsOpen(true);
+      ['openSheetsExport', 'segment', 'groupId', 'todayOnly', 'q'].forEach(
+        (k) => params.delete(k)
+      );
+      const nextSearch = params.toString();
+      const nextUrl = `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}`;
+      window.history.replaceState({}, '', nextUrl);
+      return;
+    }
+
+    if (loading || leads.length === 0) return;
     const prepareLeadId = params.get('prepareLead');
     if (prepareLeadId && leads.some((l) => l.id === prepareLeadId)) {
       setSelectedLeadId(prepareLeadId);
@@ -121,6 +160,11 @@ export default function App() {
   const qualifiedLeads = useMemo(
     () => leads.filter((l) => !l.isBrokerOrSpam && l.recordKind !== 'page_ad'),
     [leads]
+  );
+
+  const renterLeadsCount = useMemo(
+    () => qualifiedLeads.filter((l) => l.intent === 'Renter').length,
+    [qualifiedLeads]
   );
 
   const pageAdsLeads = useMemo(
@@ -148,92 +192,16 @@ export default function App() {
     [leads]
   );
 
-  const filteredLeads = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    const todayCairoKey = new Intl.DateTimeFormat('en-CA', {
-      timeZone: 'Africa/Cairo',
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-    }).format(new Date());
-
-    return leads.filter((lead) => {
-      if (groupFilter !== 'all' && lead.groupId !== groupFilter) {
-        return false;
-      }
-
-      if (todayOnlyFilter) {
-        const extractedDate = new Date(lead.extractedAt);
-        const extractedKey = Number.isNaN(extractedDate.getTime())
-          ? ''
-          : new Intl.DateTimeFormat('en-CA', {
-              timeZone: 'Africa/Cairo',
-              year: 'numeric',
-              month: '2-digit',
-              day: '2-digit',
-            }).format(extractedDate);
-        const tsLower = (lead.commentTimestamp || '').toLowerCase();
-        const isToday =
-          extractedKey === todayCairoKey || tsLower.includes('today');
-        if (!isToday) return false;
-      }
-
-      if (
-        segmentFilter === 'qualified' &&
-        (lead.isBrokerOrSpam || lead.recordKind === 'page_ad')
-      ) {
-        return false;
-      }
-      if (segmentFilter === 'page_ads' && lead.recordKind !== 'page_ad') {
-        return false;
-      }
-      if (
-        segmentFilter === 'hot' &&
-        (lead.isBrokerOrSpam ||
-          lead.recordKind === 'page_ad' ||
-          lead.temperature !== 'Hot')
-      ) {
-        return false;
-      }
-      if (
-        segmentFilter === 'phones' &&
-        (lead.isBrokerOrSpam ||
-          lead.recordKind === 'page_ad' ||
-          lead.phoneNumbers.length === 0)
-      ) {
-        return false;
-      }
-      if (
-        segmentFilter === 'new' &&
-        (lead.isBrokerOrSpam ||
-          lead.recordKind === 'page_ad' ||
-          lead.status !== 'New')
-      ) {
-        return false;
-      }
-      if (
-        segmentFilter === 'brokers' &&
-        (!lead.isBrokerOrSpam || lead.recordKind === 'page_ad')
-      ) {
-        return false;
-      }
-
-      if (!q) return true;
-      const haystack = [
-        lead.authorName,
-        lead.rawComment,
-        lead.district,
-        lead.propertyType,
-        lead.budgetText,
-        lead.aiSummary,
-        lead.groupName,
-        ...lead.phoneNumbers,
-      ]
-        .join(' ')
-        .toLowerCase();
-      return haystack.includes(q);
-    });
-  }, [leads, groupFilter, segmentFilter, searchQuery, todayOnlyFilter]);
+  const filteredLeads = useMemo(
+    () =>
+      filterLeads(leads, {
+        groupId: groupFilter,
+        segment: segmentFilter,
+        todayOnly: todayOnlyFilter,
+        searchQuery,
+      }),
+    [leads, groupFilter, segmentFilter, searchQuery, todayOnlyFilter]
+  );
 
   const selectedLead = useMemo(
     () => leads.find((l) => l.id === selectedLeadId) ?? null,
@@ -368,15 +336,35 @@ export default function App() {
     },
   ];
 
-  const exportUrl =
-    groupFilter === 'all'
-      ? '/api/leads/export.csv'
-      : `/api/leads/export.csv?groupId=${encodeURIComponent(groupFilter)}`;
+  const exportQueryString = useMemo(() => {
+    const params = new URLSearchParams();
+    params.set('segment', segmentFilter);
+    if (groupFilter !== 'all') {
+      params.set('groupId', groupFilter);
+    }
+    if (todayOnlyFilter) {
+      params.set('todayOnly', 'true');
+    }
+    const trimmedSearch = searchQuery.trim();
+    if (trimmedSearch) {
+      params.set('q', trimmedSearch);
+    }
+    return params.toString();
+  }, [segmentFilter, groupFilter, todayOnlyFilter, searchQuery]);
 
-  const outreachHtmlUrl =
-    groupFilter === 'all'
-      ? '/api/leads/export.html'
-      : `/api/leads/export.html?groupId=${encodeURIComponent(groupFilter)}`;
+  const exportUrl = `/api/leads/export.csv?${exportQueryString}`;
+  const outreachHtmlUrl = `/api/leads/export.html?${exportQueryString}`;
+
+  const filterSummaryText = useMemo(() => {
+    const parts: string[] = [SEGMENT_LABELS[segmentFilter]];
+    if (groupFilter !== 'all') {
+      const groupName = groups.find((g) => g.id === groupFilter)?.name;
+      if (groupName) parts.push(groupName);
+    }
+    if (todayOnlyFilter) parts.push('Today Only');
+    if (searchQuery.trim()) parts.push(`Search: "${searchQuery.trim()}"`);
+    return parts.join(' · ');
+  }, [segmentFilter, groupFilter, groups, todayOnlyFilter, searchQuery]);
 
   return (
     <div className="flex min-h-screen bg-[#F8FAFC] text-[#0F172A]">
@@ -425,19 +413,27 @@ export default function App() {
         </nav>
 
         <div className="space-y-2 border-t border-slate-200 p-4">
+          <button
+            type="button"
+            onClick={() => setGoogleSheetsOpen(true)}
+            className="flex w-full items-center justify-center gap-2 rounded-lg bg-[#0F766E] px-3 py-2 text-xs font-medium text-white transition-colors hover:bg-[#0D655E] whitespace-nowrap shrink-0"
+          >
+            <FileSpreadsheet className="h-3.5 w-3.5" />
+            Export Google Sheet ({filteredLeads.length})
+          </button>
           <a
             href={exportUrl}
             className="flex w-full items-center justify-center gap-2 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 whitespace-nowrap shrink-0"
           >
             <Download className="h-3.5 w-3.5" />
-            Export Leads CSV
+            Export Filtered CSV ({filteredLeads.length})
           </a>
           <a
             href={outreachHtmlUrl}
             className="flex w-full items-center justify-center gap-2 rounded-lg bg-[#0F766E]/10 px-3 py-2 text-xs font-medium text-[#0F766E] transition-colors hover:bg-[#0F766E]/15 whitespace-nowrap shrink-0"
           >
             <MessageSquare className="h-3.5 w-3.5" />
-            Export Messenger Sheet
+            Export Outreach Sheet ({filteredLeads.length})
           </a>
         </div>
       </aside>
@@ -494,6 +490,26 @@ export default function App() {
                 );
               })}
             </nav>
+            <div className="space-y-2 border-t border-slate-200 p-4">
+              <button
+                type="button"
+                onClick={() => {
+                  setMobileMenuOpen(false);
+                  setGoogleSheetsOpen(true);
+                }}
+                className="flex w-full items-center justify-center gap-2 rounded-lg bg-[#0F766E] px-3 py-2 text-xs font-medium text-white transition-colors hover:bg-[#0D655E]"
+              >
+                <FileSpreadsheet className="h-3.5 w-3.5" />
+                Export Google Sheet ({filteredLeads.length})
+              </button>
+              <a
+                href={exportUrl}
+                className="flex w-full items-center justify-center gap-2 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
+              >
+                <Download className="h-3.5 w-3.5" />
+                Export Filtered CSV
+              </a>
+            </div>
           </aside>
         </div>
       )}
@@ -599,6 +615,7 @@ export default function App() {
                   {(
                     [
                       ['qualified', `All Qualified (${qualifiedLeads.length})`],
+                      ['renter', `Renter (${renterLeadsCount})`],
                       ['page_ads', `Page Ads (${pageAdsLeads.length})`],
                       ['hot', `Hot Leads (${hotLeadsCount})`],
                       ['phones', `With Phone (${phoneLeadsCount})`],
@@ -658,6 +675,15 @@ export default function App() {
                       </option>
                     ))}
                   </select>
+
+                  <button
+                    type="button"
+                    onClick={() => setGoogleSheetsOpen(true)}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-[#0F766E]/30 bg-[#0F766E]/10 px-3 py-2 text-xs font-medium text-[#0F766E] transition-colors hover:bg-[#0F766E]/15 whitespace-nowrap shrink-0"
+                  >
+                    <FileSpreadsheet className="h-3.5 w-3.5" />
+                    Google Sheet ({filteredLeads.length})
+                  </button>
                 </div>
               </div>
 
@@ -919,6 +945,7 @@ export default function App() {
             <ExtractStudio
               groups={groups}
               initialGroupId={extractTargetGroupId}
+              hasGeminiKey={Boolean(automationStatus?.hasGeminiKey)}
               onOpenAddGroup={() => setAddGroupOpen(true)}
               onGroupCreated={handleGroupCreated}
               onExtracted={handleExtracted}
@@ -963,6 +990,16 @@ export default function App() {
         isOpen={addGroupOpen}
         onClose={() => setAddGroupOpen(false)}
         onCreated={handleGroupCreated}
+      />
+
+      <GoogleSheetsExportModal
+        isOpen={googleSheetsOpen}
+        onClose={() => setGoogleSheetsOpen(false)}
+        leads={filteredLeads}
+        groupUrlById={groupUrlById}
+        filterSummaryText={filterSummaryText}
+        exportCsvUrl={exportUrl}
+        exportQueryString={exportQueryString}
       />
 
       <LeadInspectorDrawer
