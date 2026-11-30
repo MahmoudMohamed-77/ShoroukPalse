@@ -994,30 +994,51 @@ export const AutomationCenter: React.FC<AutomationCenterProps> = ({
                       </td>
 
                       <td className="max-w-xs px-4 py-3.5 align-top text-xs">
-                        <div
-                          className={`font-medium ${
-                            group.lastAutoSyncStatus === 'success'
-                              ? 'text-[#0F766E]'
-                              : group.lastAutoSyncStatus === 'error'
-                                ? 'text-red-700'
-                                : group.lastAutoSyncStatus === 'needs_connector'
-                                  ? 'text-amber-700'
-                                  : 'text-slate-500'
-                          }`}
-                        >
-                          {group.lastAutoSyncStatus === 'success'
-                            ? 'Synced'
-                            : group.lastAutoSyncStatus === 'error'
-                              ? 'Sync Error'
-                              : group.lastAutoSyncStatus === 'needs_connector'
-                                ? 'Needs Cloud Secret or Userscript'
-                                : 'Ready'}
-                        </div>
-                        {group.lastAutoSyncMessage && (
-                          <p className="mt-0.5 text-slate-500">
-                            {group.lastAutoSyncMessage}
-                          </p>
-                        )}
+                        {(() => {
+                          const isStaleNeedsConnector =
+                            group.lastAutoSyncStatus === 'needs_connector' &&
+                            hasCloudScraper;
+                          return (
+                            <>
+                              <div
+                                className={`font-medium ${
+                                  group.lastAutoSyncStatus === 'success'
+                                    ? 'text-[#0F766E]'
+                                    : group.lastAutoSyncStatus === 'error'
+                                      ? 'text-red-700'
+                                      : isStaleNeedsConnector
+                                        ? 'text-[#0F766E]'
+                                        : group.lastAutoSyncStatus ===
+                                            'needs_connector'
+                                          ? 'text-amber-700'
+                                          : 'text-slate-500'
+                                }`}
+                              >
+                                {group.lastAutoSyncStatus === 'success'
+                                  ? 'Synced'
+                                  : group.lastAutoSyncStatus === 'error'
+                                    ? 'Sync Error'
+                                    : isStaleNeedsConnector
+                                      ? 'Secret Connected — Pending Sync'
+                                      : group.lastAutoSyncStatus ===
+                                          'needs_connector'
+                                        ? 'Needs Cloud Secret or Userscript'
+                                        : 'Ready'}
+                              </div>
+                              {isStaleNeedsConnector ? (
+                                <p className="mt-0.5 text-slate-500">
+                                  Session cookie detected. Click Sync Now or wait up to 1 minute for the next automatic sync.
+                                </p>
+                              ) : (
+                                group.lastAutoSyncMessage && (
+                                  <p className="mt-0.5 text-slate-500">
+                                    {group.lastAutoSyncMessage}
+                                  </p>
+                                )
+                              )}
+                            </>
+                          );
+                        })()}
                       </td>
 
                       <td className="px-6 py-3.5 text-right align-top">

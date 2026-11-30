@@ -1,0 +1,19 @@
+services:
+  - type: web
+    name: shoroukpulse
+    runtime: node
+    plan: free
+    buildCommand: npm install && npm run build
+    startCommand: npm start
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: FB_SESSION_COOKIE
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: WEBHOOK_INGEST_SECRET
+        sync: false
+      - key: APP_URL
+        sync: false
