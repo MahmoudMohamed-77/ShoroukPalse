@@ -48,11 +48,12 @@ interface ApifyCommentItem {
   commentText?: string;
   authorName?: string;
   profileName?: string;
-  author?: { name?: string };
+  profileUrl?: string;
+  author?: { name?: string; url?: string; profileUrl?: string };
   commentUrl?: string;
   url?: string;
   date?: string;
-  timestamp?: string;
+  timestamp?: string | number;
 }
 
 interface ApifyGroupPostItem {
@@ -61,13 +62,34 @@ interface ApifyGroupPostItem {
   text?: string;
   message?: string;
   time?: string;
+  timestamp?: number;
+  pageName?: string;
+  user?: { id?: string; name?: string; profileUrl?: string };
+  author?: { name?: string; url?: string };
   topComments?: ApifyCommentItem[];
   comments?: ApifyCommentItem[];
   commentsList?: ApifyCommentItem[];
 }
 
+class FacebookSessionChallengeError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'FacebookSessionChallengeError';
+  }
+}
+
 const activeGroupSyncs = new Set<string>();
 let schedulerTimer: ReturnType<typeof setInterval> | null = null;
+let challengedCookieHash: string | null = null;
+const lastServerCookieAttemptAt = new Map<string, number>();
+
+function hashCookie(cookieHeader: string): string {
+  return crypto.createHash('sha256').update(cookieHeader.trim()).digest('hex');
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
 
 export function getAutomationStatus(): AutomationStatus {
   const hasGeminiKey = Boolean(process.env.GEMINI_API_KEY?.trim());
@@ -221,20 +243,43 @@ export async function processIncomingCommentsBatch(params: {
   };
 }
 
+function parseApifyIso(raw?: string | number): string | undefined {
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 1_000_000_000) {
+    return new Date(raw > 10_000_000_000 ? raw : raw * 1000).toISOString();
+  }
+  if (typeof raw === 'string' && raw.trim()) {
+    const parsed = Date.parse(raw.trim());
+    if (!Number.isNaN(parsed)) {
+      return new Date(parsed).toISOString();
+    }
+  }
+  return undefined;
+}
+
 async function fetchViaApify(group: FacebookGroup, token: string): Promise<CommentInputItem[]> {
-  const endpoint =
-    'https://api.apify.com/v2/acts/apify~facebook-groups-scraper/run-sync-get-dataset-items?timeout=90';
+  const isGroupUrl = group.url.toLowerCase().includes('/groups/');
+  const actorId = isGroupUrl
+    ? 'apify~facebook-groups-scraper'
+    : 'apify~facebook-posts-scraper';
+  const endpoint = `https://api.apify.com/v2/acts/${actorId}/run-sync-get-dataset-items?timeout=90`;
+  const payload = isGroupUrl
+    ? {
+        startUrls: [{ url: group.url }],
+        resultsLimit: 12,
+        viewOption: 'CHRONOLOGICAL',
+      }
+    : {
+        startUrls: [{ url: group.url }],
+        resultsLimit: 12,
+      };
+
   const res = await fetch(endpoint, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
       Authorization: `Bearer ${token}`,
     },
-    body: JSON.stringify({
-      startUrls: [{ url: group.url }],
-      resultsLimit: 12,
-      viewOption: 'CHRONOLOGICAL',
-    }),
+    body: JSON.stringify(payload),
   });
 
   if (!res.ok) {
@@ -248,7 +293,28 @@ async function fetchViaApify(group: FacebookGroup, token: string): Promise<Comme
   const collected: CommentInputItem[] = [];
   for (const post of posts) {
     const postUrl = sanitizeHttpUrl(post.url || post.postUrl || group.url);
-    const postContext = String(post.text || post.message || '').slice(0, 260);
+    const postText = String(post.text || post.message || '').trim();
+    const postContext = postText.slice(0, 260);
+    const postIso = parseApifyIso(post.time ?? post.timestamp);
+
+    if (postText.length >= 12) {
+      collected.push({
+        authorName: String(
+          post.user?.name || post.author?.name || post.pageName || 'Facebook Member'
+        ).trim(),
+        authorProfileUrl: sanitizeHttpUrl(
+          post.user?.profileUrl || post.author?.url || ''
+        ),
+        text: postText,
+        recordKind: isGroupUrl ? 'comment' : 'page_ad',
+        timestamp: String(post.time || 'Recent'),
+        createdAtIso: postIso,
+        postContext: isGroupUrl ? 'Group Post' : 'Facebook Page Ad',
+        postUrl,
+        commentUrl: postUrl,
+      });
+    }
+
     const commentNodes = [
       ...(Array.isArray(post.topComments) ? post.topComments : []),
       ...(Array.isArray(post.comments) ? post.comments : []),
@@ -262,15 +328,20 @@ async function fetchViaApify(group: FacebookGroup, token: string): Promise<Comme
         authorName: String(
           c.authorName || c.profileName || c.author?.name || 'Facebook Member'
         ).trim(),
+        authorProfileUrl: sanitizeHttpUrl(
+          c.profileUrl || c.author?.profileUrl || c.author?.url || ''
+        ),
         text,
+        recordKind: 'comment',
         timestamp: String(c.date || c.timestamp || post.time || 'Recent'),
+        createdAtIso: parseApifyIso(c.date ?? c.timestamp) ?? postIso,
         postContext,
         postUrl,
         commentUrl: sanitizeHttpUrl(c.commentUrl || c.url || postUrl),
       });
     }
   }
-  return collected;
+  return filterItemsForTodayIfEnabled(collected, group.todayOnly).slice(0, 80);
 }
 
 async function fetchViaFacebookGraph(
@@ -348,21 +419,23 @@ async function fetchFacebookHtmlWithCookie(
     headers: {
       Cookie: cookieHeader,
       'User-Agent':
-        'Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0',
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:131.0) Gecko/20100101 Firefox/131.0',
       Accept:
         'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
       'Accept-Language': 'en-US,en;q=0.9,ar;q=0.8',
+      'Upgrade-Insecure-Requests': '1',
       'Sec-Fetch-Dest': 'document',
       'Sec-Fetch-Mode': 'navigate',
-      'Sec-Fetch-Site': 'none',
+      'Sec-Fetch-Site': 'same-origin',
     },
   });
 
   if (res.status >= 300 && res.status < 400) {
     const loc = res.headers.get('location') || '';
     if (loc.includes('/login') || loc.includes('checkpoint')) {
-      throw new Error(
-        'Facebook redirected to login/checkpoint. Refresh FB_SESSION_COOKIE in Settings > Secrets or use the Free Browser Auto-Watcher.'
+      challengedCookieHash = hashCookie(cookieHeader);
+      throw new FacebookSessionChallengeError(
+        'Facebook redirected to login/checkpoint (cloud server IP + personal cookie triggers Facebook security logouts). Server cookie auto-sync is now paused to protect your account — remove FB_SESSION_COOKIE from Secrets/Variables and use the Free Browser Auto-Watcher (runs on your own browser IP), or use a dedicated secondary account at 15–30 min intervals.'
       );
     }
     if (allowRedirectFailSilently) return null;
@@ -380,8 +453,9 @@ async function fetchFacebookHtmlWithCookie(
     html.includes('/login/?next=') ||
     html.includes('checkpoint/')
   ) {
-    throw new Error(
-      'Facebook session cookie is expired or challenged. Update FB_SESSION_COOKIE in Settings > Secrets or use the Free Browser Auto-Watcher.'
+    challengedCookieHash = hashCookie(cookieHeader);
+    throw new FacebookSessionChallengeError(
+      'Facebook session cookie was logged out or challenged. Server cookie auto-sync is paused to avoid further checkpoints — remove FB_SESSION_COOKIE and use the Free Browser Auto-Watcher (Violentmonkey), or refresh with a secondary account cookie.'
     );
   }
 
@@ -526,11 +600,11 @@ async function fetchViaFacebookSessionCookie(
     }
   }
 
-  // Deep-fetch discovered posts so comments collapsed inside posts are captured automatically
-  const postQueue = Array.from(discoveredPostUrls).slice(0, 25);
+  // Deep-fetch a safe cap of discovered posts with human-like pacing to avoid rate limits / logouts
+  const postQueue = Array.from(discoveredPostUrls).slice(0, 6);
   for (const postUrl of postQueue) {
     try {
-      await new Promise((r) => setTimeout(r, 150));
+      await sleep(950 + Math.floor(Math.random() * 650));
       const postHtml = await fetchFacebookHtmlWithCookie(
         postUrl,
         cookieHeader,
@@ -546,9 +620,12 @@ async function fetchViaFacebookSessionCookie(
       }
       const postParsed = extractFacebookFeedData(postHtml, group);
       addItems(postParsed.items);
-      if (allItems.length >= 80) break;
+      if (allItems.length >= 60) break;
     } catch (err) {
-      if (err instanceof Error && err.message.includes('FB_SESSION_COOKIE')) {
+      if (
+        err instanceof FacebookSessionChallengeError ||
+        (err instanceof Error && err.message.includes('FB_SESSION_COOKIE'))
+      ) {
         throw err;
       }
     }
@@ -560,6 +637,7 @@ async function fetchViaFacebookSessionCookie(
     );
   }
 
+  challengedCookieHash = null;
   return filterItemsForTodayIfEnabled(allItems, group.todayOnly).slice(0, 80);
 }
 
@@ -677,6 +755,10 @@ export async function getDueAutoSyncGroups(): Promise<FacebookGroup[]> {
 
 let isSchedulerTickRunning = false;
 
+const SERVER_COOKIE_MIN_INTERVAL_MS = 10 * 60_000;
+const APIFY_MIN_INTERVAL_MS = 15 * 60_000;
+const lastApifyAttemptAt = new Map<string, number>();
+
 async function runDueGroupSyncs(): Promise<void> {
   if (isSchedulerTickRunning) return;
   const apifyToken = process.env.APIFY_API_TOKEN?.trim();
@@ -686,10 +768,48 @@ async function runDueGroupSyncs(): Promise<void> {
     return;
   }
 
+  const usingCookieOnly = Boolean(fbCookie && !apifyToken && !fbToken);
+  if (usingCookieOnly && fbCookie && challengedCookieHash === hashCookie(fbCookie)) {
+    // Pause background cookie polling after a login/checkpoint so we don't keep locking the user's account
+    return;
+  }
+
   isSchedulerTickRunning = true;
   try {
     const dueGroups = await getDueAutoSyncGroups();
     if (dueGroups.length === 0) return;
+
+    if (apifyToken) {
+      const now = Date.now();
+      for (const group of dueGroups) {
+        const lastAttempt = lastApifyAttemptAt.get(group.id) || 0;
+        const minCooldown = Math.max(
+          APIFY_MIN_INTERVAL_MS,
+          Math.max(1, group.syncIntervalMinutes || 15) * 60_000
+        );
+        if (now - lastAttempt < minCooldown) continue;
+        lastApifyAttemptAt.set(group.id, Date.now());
+        await syncGroupAutomatically(group.id);
+      }
+      return;
+    }
+
+    if (usingCookieOnly) {
+      const now = Date.now();
+      for (const group of dueGroups) {
+        if (fbCookie && challengedCookieHash === hashCookie(fbCookie)) break;
+        const lastAttempt = lastServerCookieAttemptAt.get(group.id) || 0;
+        const minCooldown = Math.max(
+          SERVER_COOKIE_MIN_INTERVAL_MS,
+          Math.max(1, group.syncIntervalMinutes || 1) * 60_000
+        );
+        if (now - lastAttempt < minCooldown) continue;
+        lastServerCookieAttemptAt.set(group.id, Date.now());
+        await syncGroupAutomatically(group.id);
+        await sleep(1_800);
+      }
+      return;
+    }
 
     const batchSize = 3;
     for (let i = 0; i < dueGroups.length; i += batchSize) {

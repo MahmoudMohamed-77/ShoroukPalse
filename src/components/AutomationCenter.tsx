@@ -30,8 +30,8 @@ function buildUserscript(ingestUrl: string, dueGroupsUrl: string): string {
   return `// ==UserScript==
 // @name         ShoroukPulse Auto-Collector (Free 24/7 Sync)
 // @namespace    shoroukpulse
-// @version      2.4.0
-// @description  Automatically syncs all scheduled Auto-Sync El Shorouk Facebook groups, crawls post comments, and pre-fills Messenger links
+// @version      2.5.0
+// @description  Automatically syncs scheduled Auto-Sync El Shorouk Facebook groups with safe pacing, crawls post comments, and pre-fills Messenger links
 // @match        https://www.facebook.com/*
 // @match        https://web.facebook.com/*
 // @match        https://www.messenger.com/*
@@ -49,6 +49,15 @@ function buildUserscript(ingestUrl: string, dueGroupsUrl: string): string {
   const DUE_GROUPS_URL = ${JSON.stringify(dueGroupsUrl)};
   const sentKeys = new Set();
   let isPollingDueGroups = false;
+  let challengeBackoffUntil = 0;
+
+  function sleep(ms) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+
+  function isChallengeHtml(html) {
+    return !html || html.includes('id="login_form"') || html.includes('/login/?next=') || html.includes('checkpoint/');
+  }
 
   function readPreparedMessengerText() {
     try {
@@ -489,12 +498,14 @@ function buildUserscript(ingestUrl: string, dueGroupsUrl: string): string {
 
   async function syncScheduledGroupsInBackground() {
     if (isPollingDueGroups) return;
+    if (Date.now() < challengeBackoffUntil) return;
     isPollingDueGroups = true;
     try {
       const { dueGroups } = await fetchDueAndWatchlist();
 
-      for (const g of dueGroups.slice(0, 10)) {
+      for (const g of dueGroups.slice(0, 3)) {
         if (!g.fbGroupId || String(g.fbGroupId).toLowerCase() === 'profile.php') continue;
+        if (Date.now() < challengeBackoffUntil) break;
         try {
           const allItems = [];
           const isGroupUrl = String(g.url || '').toLowerCase().includes('/groups/');
@@ -515,31 +526,45 @@ function buildUserscript(ingestUrl: string, dueGroupsUrl: string): string {
               ].filter(Boolean);
           const postQueue = new Set();
           for (let i = 0; i < feedUrls.length; i++) {
+            if (i > 0) await sleep(1200 + Math.floor(Math.random() * 800));
             const resp = await fetch(feedUrls[i], { credentials: 'include' });
             if (!resp.ok) continue;
             const html = await resp.text();
+            if (isChallengeHtml(html)) {
+              challengeBackoffUntil = Date.now() + 5 * 60 * 1000;
+              break;
+            }
             const parsed = extractFromRelayHtml(html, g.url);
             for (const item of parsed.items) allItems.push(item);
             for (const pUrl of parsed.postUrls) postQueue.add(pUrl);
-            if (postQueue.size >= 15 && allItems.length >= 25) break;
+            if (postQueue.size >= 8 && allItems.length >= 20) break;
           }
-          for (const pUrl of Array.from(postQueue).slice(0, 15)) {
+          if (Date.now() < challengeBackoffUntil) break;
+          for (const pUrl of Array.from(postQueue).slice(0, 6)) {
             try {
+              await sleep(1100 + Math.floor(Math.random() * 900));
               const pResp = await fetch(pUrl, { credentials: 'include' });
               if (!pResp.ok) continue;
               const pHtml = await pResp.text();
+              if (isChallengeHtml(pHtml)) {
+                challengeBackoffUntil = Date.now() + 5 * 60 * 1000;
+                break;
+              }
               const pParsed = extractFromRelayHtml(pHtml, g.url);
               for (const item of pParsed.items) allItems.push(item);
-              if (allItems.length >= 75) break;
+              if (allItems.length >= 60) break;
             } catch (e) {}
           }
-          await sendToShoroukPulse({
-            groupId: g.id,
-            groupUrlOrId: g.url,
-            groupName: g.name,
-            markSyncedIfEmpty: true,
-            comments: allItems.slice(0, 75),
-          });
+          if (allItems.length > 0 || Date.now() >= challengeBackoffUntil) {
+            await sendToShoroukPulse({
+              groupId: g.id,
+              groupUrlOrId: g.url,
+              groupName: g.name,
+              markSyncedIfEmpty: true,
+              comments: allItems.slice(0, 60),
+            });
+          }
+          await sleep(1500 + Math.floor(Math.random() * 1000));
         } catch (e) {}
       }
     } finally {
@@ -836,23 +861,23 @@ export const AutomationCenter: React.FC<AutomationCenterProps> = ({
 
         <div className="rounded-xl border border-slate-200 bg-white p-5">
           <div className="text-xs font-medium text-slate-500">
-            Free 24/7 Cloud Scheduler (Server)
+            24/7 Cloud Scheduler (No Browser Needed)
           </div>
           <div
             className={`mt-1.5 text-sm font-semibold ${
               hasCloudScraper ? 'text-[#0F766E]' : 'text-amber-700'
             }`}
           >
-            {status?.hasFacebookCookie
-              ? 'Free Session Cookie Connected'
-              : status?.hasApifyToken
-                ? 'Apify Scraper Connected'
+            {status?.hasApifyToken
+              ? 'Apify Cloud Connected (Zero Logouts)'
+              : status?.hasFacebookCookie
+                ? 'Server Session Cookie Connected'
                 : status?.hasFacebookToken
                   ? 'Meta Graph API Connected'
-                  : 'Optional — Free Cookie or Browser Runner'}
+                  : 'Add APIFY_API_TOKEN or Secondary Cookie'}
           </div>
           <p className="mt-1 text-xs text-slate-500">
-            Add <span className="font-mono-tabular">FB_SESSION_COOKIE</span> (100% free) in Settings &gt; Secrets for server syncing even when your browser is closed, or use the free browser scheduler below.
+            For 100% hands-off 24/7 syncing with zero Facebook logouts, add <span className="font-mono-tabular">APIFY_API_TOKEN</span> (Apify free $5/mo credit) in Railway/Secrets — or use a dedicated secondary account&apos;s <span className="font-mono-tabular">FB_SESSION_COOKIE</span>.
           </p>
         </div>
 
@@ -1116,19 +1141,19 @@ export const AutomationCenter: React.FC<AutomationCenterProps> = ({
         <div className="mt-5 grid grid-cols-1 gap-4 lg:grid-cols-2">
           <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-4">
             <div className="text-xs font-semibold text-slate-900">
-              Option 1: Free Browser Auto-Scheduler (Best Reliability · $0)
+              Option 1: Free Browser Auto-Watcher (Safest · Zero Logouts · $0)
             </div>
             <p className="mt-1.5 text-xs leading-relaxed text-slate-600">
-              Install <span className="font-medium text-slate-800">Violentmonkey</span> or <span className="font-medium text-slate-800">Tampermonkey</span> in Firefox/Chrome and add the script above. Keep any single Facebook tab open — it automatically checks <span className="font-mono-tabular">/api/automation/due-groups</span> every minute, fetches every <span className="font-medium text-slate-800">Auto-Sync On</span> group on its schedule, and sends new comments + post links straight here.
+              Install <span className="font-medium text-slate-800">Violentmonkey</span> or <span className="font-medium text-slate-800">Tampermonkey</span> in Firefox/Chrome and add the script above (v2.5.0 with safe request pacing). Keep one Facebook tab open — requests come from your real home browser IP (not a cloud datacenter IP), preventing Facebook logouts and checkpoints. If using this, remove <span className="font-mono-tabular">FB_SESSION_COOKIE</span> from cloud Secrets/Variables so the server doesn&apos;t conflict with your browser session.
             </p>
           </div>
 
           <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-4">
             <div className="text-xs font-semibold text-slate-900">
-              Option 2: Free 24/7 Cloud Scheduler via <span className="font-mono-tabular">FB_SESSION_COOKIE</span> ($0)
+              Option 2: 100% Hands-Off 24/7 Cloud Sync (Zero Browser Tabs)
             </div>
             <p className="mt-1.5 text-xs leading-relaxed text-slate-600">
-              Want automatic group + post-comment syncing even when your browser is closed? In Firefox DevTools, open <span className="font-medium text-slate-800">Network</span>, reload Facebook, click the first <span className="font-mono-tabular">www.facebook.com</span> request, right-click <span className="font-medium text-slate-800">Request Headers &gt; Cookie &gt; Copy Value</span>, and paste it into <span className="font-medium text-slate-800">Settings &gt; Secrets</span> as <span className="font-mono-tabular">FB_SESSION_COOKIE</span> (or combine <span className="font-mono-tabular">c_user=...; xs=...; datr=...; fr=...; sb=...</span> from <span className="font-medium text-slate-800">Storage &gt; Cookies</span>).
+              <span className="font-medium text-slate-800">Best zero-logout method:</span> create a free account at <span className="font-medium text-slate-800">apify.com</span> ($5/month free starter credit, no Facebook login needed) and set <span className="font-mono-tabular">APIFY_API_TOKEN</span> in Railway Variables / Secrets. <span className="font-medium text-slate-800">Or if using <span className="font-mono-tabular">FB_SESSION_COOKIE</span>:</span> never use your personal account or run the same cookie on 2 servers at once — use a dedicated secondary Facebook account copied from a Private window, set only on Railway, at 15–30 min intervals.
             </p>
           </div>
         </div>
